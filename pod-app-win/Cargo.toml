@@ -1,0 +1,73 @@
+[package]
+name = "pod-app-win"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Pod App Windows 桌面端：egui 原生 UI + pod-core"
+publish = false
+
+[dependencies]
+# 共享内核（同工作区，相对路径依赖）。P2-A 外壳阶段只用 VERSION 做展示，
+# 业务接入走 `pod_core::runtime::Core`（见 src/demo.rs 的 TODO）。
+pod-core = { path = "../pod-core" }
+
+# 富内容（U3 · desktop/03）：Markdown 事件流解析（GFM 表格/删除线/数学扩展）。
+# 不需要 HTML 渲染与 CLI getopts，关默认 feature 减依赖（本地缓存 0.13.6，离线）。
+pulldown-cmark = { version = "0.13", default-features = false }
+# 公式适配层（U3 · pod-math）：latex-rust fork 的「一次布局→多次回放」egui 矢量公式。
+# 只读使用 `measure/paint`，不直接构造 MathLayout（见 desktop/03 §9）。
+pod-math = { path = "../pod-math" }
+
+# 桌面 UI（U1）：版本按 U-01 锁定 0.38；default-features 关掉 wgpu/web/system_fonts
+# 等不需要的重能力，只保留 OpenGL(glow) 渲染 + 默认字体 + 原生 clipboard。
+# `monochrome_emoji_fonts`：内置 NotoEmoji（epaint_default_fonts 已随依赖携带），
+# 供一级导航图标（`desktop/01` §3.2 图标 + 文字）使用，避免 emoji 变豆腐块。
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+
+# 网络驱动（P2-B1）：内核的登录/发送/结构刷新是 `async fn`（core/01 §5：内核不自建 runtime），
+# 宿主自持一个 current-thread runtime：SSE 监督器常驻后台线程驱动，UI 线程用
+# `Handle::block_on` 同步等待单次请求（P2-C actor 化后移除阻塞）。
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync"] }
+# JSON（capabilities 请求体 / 投影测试构造 `settings`）；与 pod-core 同版本，离线已缓存。
+serde_json = "1"
+
+# ---- 平台集成（P2-E，src/platform/；版本按本机缓存锁定，离线可解析）----
+# 窗口状态/单实例唤醒文件 JSON：serde derive（与 pod-core 同版本）。
+serde = { version = "=1.0.230", features = ["derive"] }
+# 内嵌托盘/窗口图标 assets/tray.png 的解码（RGBA8 → 像素缓冲；tray-icon 不提供 PNG 解码）。
+png = "=0.18.1"
+# 消息图片附件 JPEG 解码（U3 附件批次 · task-89；纯安全 Rust，无 unsafe 需求）。
+# 关默认 feature 去掉 x86/neon 平台加速（保持可移植、减少编译面；`std` 提供 Cursor/IO）。
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+# 单实例：命名互斥量（首实例持锁，第二实例投递 argv 后退出，desktop/01 §2.5）。
+single-instance = "=0.3.3"
+# 平台标准目录（%APPDATA% = Known Folder RoamingAppData），不猜路径（desktop/01 §2.3）。
+directories = "=6.0.0"
+# DPAPI 设备密钥（1.0.0 收尾 · task-86）：明文/解密缓冲用完清零（与 pod-core 同版本，离线已缓存）。
+zeroize = "1"
+
+# Windows 专属：tray-icon 默认 feature 只服务 Linux（libappindicator/gtk），Windows 关闭即可；
+# notify-rust 默认 feature 是 Linux dbus/zbus，Windows 用内置 tauri-winrt-notification 后端。
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "=0.28.0", default-features = false }
+notify-rust = { version = "=4.19.0", default-features = false }
+# DPAPI 设备密钥（task-86）：crypt32 `CryptProtectData` 在 windows crate 里是 `unsafe fn`
+# （裸指针入参），与 crate 级 `#![forbid(unsafe_code)]` 冲突；改用同一 crate 的 WinRT 安全封装
+# `Security_Cryptography_DataProtection::DataProtectionProvider`（`LOCAL=user` 用户级 DPAPI-NG，
+# 语义等价：绑定当前用户 + 本机）。见 src/platform/dpapi.rs 模块文档。
+windows = { version = "=0.62.2", features = [
+    "Security_Cryptography",
+    "Security_Cryptography_DataProtection",
+    "Storage_Streams",
+] }
+
+[[bin]]
+name = "pod-app-win"
+path = "src/main.rs"
+
+# P2-E 平台模块的编译/单元测试入口：`src/main.rs` 的 `mod platform;` 由后续 app.rs 集成任务
+# 添加；在此之前用独立 test 目标让 `src/platform/**` 进入 `cargo test --all-targets` 的编译与
+# 过渡期 lint 配置保留（平台依赖已在 bin 目标使用；若后续确认无需要可删除）。
+[lints.cargo]
+unused_dependencies = "allow"

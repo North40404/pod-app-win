@@ -1,0 +1,23 @@
+# UniFFI Kotlin 绑定配置（导出 crate 为 pod-core，配置放 crate 根；android/05 §4.4）。
+#
+# 版本锁（android/05 §4.2）：`uniffi` 运行期与 `uniffi-bindgen-android` 必须同为 0.33.0，
+# 两处版本号在 Cargo.toml 里用 "=0.33.0" 精确锁定；升级时同批修改并重跑绑定生成。
+#
+# 生成命令（由 project-dev/pod-app-android/rust/build-rust.ps1 封装）：
+#   cargo run -- generate <libpod_core.so> --crate pod_core --language kotlin \
+#     --out-dir <app/src/main/java> --no-format --config <rust/uniffi-global.toml>
+
+[bindings.kotlin]
+# 生成 Kotlin 的包名（docs/pod-app-android/00-目录与产物.md：UniFFI 生成包 = com.pod.core）。
+package_name = "com.pod.core"
+# JNA 加载的库名：Android 为 libpod_core.so、桌面单测为 pod_core.dll / libpod_core.so；
+# 必须与 pod-core 的 [lib].name 一致，否则 Native.register 报 UnsatisfiedLinkError。
+cdylib_name = "pod_core"
+# Android：使用 android.system.SystemCleaner（对象回收）；桌面 JVM 单测仍可加载。
+android = true
+# 保留 contract version + 每函数 checksum 校验（android/05 §4.5）。
+# app-services 生产上设为 true 是为了缩短启动时间，我们不学：单 App 内置 .so，
+# 保持校验可以第一时间发现「绑定与 .so 不同批构建」的错配。
+omit_checksums = false
+# 可选：按 App 的 Kotlin 版本裁剪生成代码（P4 锁定 Kotlin 版本后再开，见 android/05 §4.2）。
+# kotlin_target_version = "2.0.0"

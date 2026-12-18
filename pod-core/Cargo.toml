@@ -1,0 +1,57 @@
+[package]
+name = "pod-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Pod App 共享 Rust 内核：协议 DTO / 本地 SQLite / 同步状态机 / 文件 / 设备密钥"
+publish = false
+
+[lib]
+name = "pod_core"
+path = "src/lib.rs"
+# `lib`（rlib）供桌面/测试；`cdylib` 供 Android 经 JNA 加载（core/03 §6.1；android/05 §1.2 要点 3）。
+# 不导出 `staticlib`：1.0 不做 iOS/静态链接。
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+# 协议 DTO / 帧 / fixtures：统一 camelCase，未知字段忽略（不用 deny_unknown_fields）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 错误模型：公共 API 只暴露单一枚举（core/01 §8）。
+thiserror = "2"
+# 设备密钥 / 签名 / 密钥标识（core/03 §2–§5；Batch 3 由 `crypto` 正式使用）：
+# Ed25519 纯模式（RFC 8032）+ base64url 无填充编码（公钥 43 / 签名 86 字符）+ keyId 摘要。
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+base64 = "0.22"
+zeroize = "1"
+# 本地 SQLite（core/02 §2，选型 D7）：bundled 静态编译，宿主不需系统 sqlite3。
+# 仅 `db` 模块使用；安全 API，无手写 unsafe（core/00 §1-4）。
+rusqlite = { version = "0.44", features = ["bundled"] }
+# 同步引擎（core/02 §6，选型 D-C2-6）：SSE 客户端与取消/超时/退避原语。
+# tokio 只提供原语，**不在库内创建 runtime**（core/01 §5：宿主自持 runtime）。
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+# SSE 传输：rustls（不用 OpenSSL，便于 Windows/Android 交叉编译）+ stream 手写解帧。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+# 字节流处理：`bytes_stream()` 的 chunk 类型 + `StreamExt` 驱动。
+bytes = "1"
+futures-util = "0.3"
+# 日志门面：subscriber 由宿主安装，内核不落日志文件（core/01 §4/§9）。
+tracing = "0.1"
+# UniFFI 边界（Android）：optional，仅 `ffi` feature 开启时编译/解析；
+# 运行期与 `project-dev/pod-app-android/rust` 的绑定生成器严格同版本（=0.33.0）。
+# 默认构建（Windows 桌面/单测）不启用 `ffi`，不引入该依赖的编译产物。
+uniffi = { version = "=0.33.0", optional = true }
+
+[features]
+# Android UniFFI 导出；`cargo check -p pod-core --features ffi` / `cargo ndk ... --features ffi`。
+# M2：`FfiCore` 自持 2-worker multi-thread tokio runtime（ffi-contract §6/Cargo 变更）；
+# `net`/`time` driver 已由 reqwest（rustls-tls + stream）传递启用；默认构建/桌面不启用本 feature。
+ffi = ["dep:uniffi", "tokio/rt-multi-thread"]
+
+[dev-dependencies]
+# 纯 Rust 单元/集成测试不额外引入断言库；如需更易读 diff 再加 pretty_assertions。
+# `tests/canonical.rs` 的 Batch 1 验签向量对拍用 hex 解码 seed/摘要；
+# ed25519-dalek / base64 已是正式依赖（crypto 模块使用），此处不再重复声明。
+hex = "0.4"

@@ -1,0 +1,344 @@
+//! FLOW-PERF-01：把会等网络的命令从 worker 主循环解耦。
+//!
+//! 背景：worker 单线程持有 `Core`；旧实现 `dispatch → run_op → net.block_on(...)` 会把
+//! 线程停住最长 10s（15s 兜底 RefreshSync、MarkRead 上报、Send HTTP 等），期间
+//! `LoadMessages` 等纯本地命令只能在命令队列里等。
+//!
+//! 现在：worker 只做「本地准备（`begin_*`）」与「结果应用（`finish_*`）」两段短操作；
+//! HTTP 用克隆出来的 `ApiClient`（共享 `AuthSession`）在同一个 worker 网络 runtime 的
+//! 独立 task 上 await，完成后把带 `epoch`/`request_id` 的 [`NetJobOutcome`] 发回；
+//! `run` 每轮非阻塞 `poll_net_jobs()` 后应用。命令队列与本地事件泵不再被网络等待阻塞。
+//!
+//! 语义保持：
+//! - 结果回执仍带命令入队时的 epoch（D-02）与全局 request id，UI 的 epoch 过滤不变；
+//! - 过期 epoch 的结果直接丢弃（不应用、不发事件；不再可能用旧请求的 401 清掉新会话）；
+//! - 超时/取消/退出仍走 `guard()`：`command_timeout` 是同一个 deadline（RefreshSync 的
+//!   两步 `/sync` → `/conversations` 共用一个 task+一个 deadline，与原 `run_op` 包裹
+//!   组合 future 时一致）；
+//! - 中断/Cancelled 的文案与既有分支相同；
+//! - 仍然只有 worker 线程能改 `Core`（网络 task 只拿 `ApiClient` 克隆，不碰 Core）。
+
+use std::time::Instant;
+
+use pod_core::net::SyncResponse;
+use pod_core::protocol::types::{ConversationListResponse, SendMessageResponse};
+use pod_core::runtime::core::SendAttempt;
+
+use super::*;
+
+/// 一次网络任务的最终回执（`guard` 包装：外为中断，内为业务结果）。
+pub(super) type Guarded<T> = Result<Result<T, CoreError>, Interrupt>;
+
+/// 整个刷新流水线（`/sync` → `/conversations`）的 Guarded 结果（一个 task、一个 deadline）。
+pub(super) type RefreshGuarded = Result<
+    (
+        Result<SyncResponse, CoreError>,
+        Result<ConversationListResponse, CoreError>,
+    ),
+    Interrupt,
+>;
+
+/// 发送类命令的两种回执形态（Send → SendSettled；RetrySend → RetrySettled）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendJobKind {
+    /// `UiCommand::Send`。
+    Send,
+    /// `UiCommand::RetrySend`。
+    Retry,
+}
+
+/// 网络 task → worker 主循环的完成回执（std mpsc，非阻塞轮询）。
+pub(super) enum NetJobOutcome {
+    /// 一次 RefreshSync（`/sync` + `/conversations` 两段共用 deadline）的结果。
+    Refresh {
+        epoch: u64,
+        request_id: u64,
+        token: u64,
+        local_rev: i64,
+        outcome: RefreshGuarded,
+    },
+    /// 发送/重试的响应。
+    Send {
+        epoch: u64,
+        request_id: u64,
+        kind: SendJobKind,
+        client_msg_id: String,
+        outcome: Guarded<SendMessageResponse>,
+    },
+    /// 已读上报的响应。
+    MarkRead {
+        epoch: u64,
+        request_id: u64,
+        view_id: ConversationId,
+        read_seq: i64,
+        outcome: Guarded<()>,
+    },
+}
+
+impl Worker {
+    /// 主循环每轮调用：非阻塞处理已完成的异步网络任务。
+    ///
+    /// 放在命令排空之后、`pump_core_events` 之前（与附件下载结果同一位置）；结果最迟
+    /// 一个 `tick`（默认 40ms）内被应用。
+    pub(super) fn poll_net_jobs(&mut self) {
+        while let Ok(outcome) = self.net_rx.try_recv() {
+            self.apply_net_job(outcome);
+        }
+    }
+
+    fn apply_net_job(&mut self, outcome: NetJobOutcome) {
+        match outcome {
+            NetJobOutcome::Refresh {
+                epoch,
+                request_id,
+                token,
+                local_rev,
+                outcome,
+            } => self.apply_refresh_outcome(epoch, request_id, token, local_rev, outcome),
+            NetJobOutcome::Send {
+                epoch,
+                request_id,
+                kind,
+                client_msg_id,
+                outcome,
+            } => self.apply_send_outcome(epoch, request_id, kind, client_msg_id, outcome),
+            NetJobOutcome::MarkRead {
+                epoch,
+                request_id,
+                view_id,
+                read_seq,
+                outcome,
+            } => self.apply_mark_read_outcome(epoch, request_id, view_id, read_seq, outcome),
+        }
+    }
+
+    /// 刷新流水线结束（成功/失败/中断）后清在途标记。
+    pub(super) fn reset_sync_in_flight(&mut self) {
+        self.sync_in_flight = false;
+    }
+
+    /// 结构同步成功：与原 `run_sync` 的 `Ok((Ok(rev), Ok(conversations)))` 分支一致。
+    fn finish_sync_ok(&mut self, rev: i64, conversations: Vec<pod_core::db::Conversation>) {
+        self.state_signal(
+            StateSignal::SyncSucceeded,
+            Some(format!(
+                "已连接（rev {rev}，{} 个会话）",
+                conversations.len()
+            )),
+        );
+        self.send_conversations_snapshot();
+        self.reset_sync_in_flight();
+        self.pump_core_events();
+    }
+
+    /// 结构同步失败（含业务错误）：与原 `Ok((sync, conversations))` 的非全成功分支一致。
+    fn finish_sync_error(&mut self, error: String) {
+        self.emit(WorkerEvent::SyncFailed(error.clone()));
+        self.state_signal(StateSignal::SyncFailed, Some(format!("同步失败：{error}")));
+        self.send_conversations_snapshot();
+        self.reset_sync_in_flight();
+        self.pump_core_events();
+    }
+
+    /// 结构同步被超时/取消/退出打断：与原 `Err(interrupt)` 分支一致（不发会话快照）。
+    fn finish_sync_interrupt(&mut self, interrupt: Interrupt) {
+        let error = interrupt_text(interrupt, "结构同步");
+        self.emit(WorkerEvent::SyncFailed(error.clone()));
+        self.state_signal(StateSignal::SyncFailed, Some(error));
+        self.reset_sync_in_flight();
+        self.pump_core_events();
+    }
+
+    fn apply_refresh_outcome(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        token: u64,
+        local_rev: i64,
+        outcome: RefreshGuarded,
+    ) {
+        // 过期（被新的刷新流水线取代/旧会话 epoch）→ 丢弃，不应用。
+        if !self.sync_in_flight || token != self.sync_token || epoch != self.signal.session_epoch()
+        {
+            return;
+        }
+        self.event_epoch = epoch;
+        self.event_request_id = request_id;
+        match outcome {
+            Err(interrupt) => self.finish_sync_interrupt(interrupt),
+            Ok((sync_result, conversations_result)) => {
+                let Some(core) = self.core.as_mut() else {
+                    self.finish_sync_error("本地内核不可用".to_owned());
+                    self.event_request_id = 0;
+                    return;
+                };
+                // 与原 run_sync 的 await 之后顺序完全一致：先应 /sync，再应 /conversations。
+                let sync = core.finish_refresh_sync(local_rev, sync_result);
+                let conversations = core.finish_refresh_conversations(conversations_result);
+                match (sync, conversations) {
+                    (Ok(rev), Ok(conversations)) => self.finish_sync_ok(rev, conversations),
+                    (sync, conversations) => {
+                        let error = sync
+                            .err()
+                            .or_else(|| conversations.err())
+                            .map_or_else(|| "未知错误".to_owned(), |error| error.to_string());
+                        self.finish_sync_error(error);
+                    }
+                }
+            }
+        }
+        self.event_request_id = 0;
+    }
+
+    /// 异步发送任务：把 `prepare_send` 得到的 Network 结果投到网络 runtime。
+    pub(super) fn spawn_send_job(
+        &mut self,
+        kind: SendJobKind,
+        client_msg_id: String,
+        attempt: SendAttempt,
+    ) {
+        let SendAttempt::Network {
+            client,
+            conversation_id,
+            request,
+        } = attempt
+        else {
+            return;
+        };
+        let epoch = self.event_epoch;
+        let request_id = self.event_request_id;
+        let deadline = Instant::now() + self.config.command_timeout;
+        let tx = self.net_tx.clone();
+        let signal = Arc::clone(&self.signal);
+        let poll = self.config.cancel_poll;
+        self.net.spawn(async move {
+            let outcome = guard(
+                client.send_message(&conversation_id, &request),
+                deadline,
+                &signal,
+                true,
+                poll,
+            )
+            .await;
+            let _ = tx.send(NetJobOutcome::Send {
+                epoch,
+                request_id,
+                kind,
+                client_msg_id,
+                outcome,
+            });
+        });
+    }
+
+    fn apply_send_outcome(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        kind: SendJobKind,
+        client_msg_id: String,
+        outcome: Guarded<SendMessageResponse>,
+    ) {
+        if epoch != self.signal.session_epoch() {
+            // 旧会话的发送结果：不应用（不污染新会话，也不触发 401 清 token）。
+            // 但把本机 pending 明确置 failed，避免「发送中」永久残留（FLOW-PERF-04）。
+            let prev_epoch = self.event_epoch;
+            self.event_epoch = epoch;
+            if let Some(core) = self.core.as_mut() {
+                let _ = core.fail_send_interrupted(&client_msg_id);
+            }
+            self.pump_core_events();
+            self.event_epoch = prev_epoch;
+            self.event_request_id = 0;
+            return;
+        }
+        self.event_epoch = epoch;
+        self.event_request_id = request_id;
+        match kind {
+            SendJobKind::Send => {
+                let (result, error_code) = match outcome {
+                    Ok(inner) => match self.core.as_mut() {
+                        Some(core) => match core.finish_send(&client_msg_id, inner) {
+                            Ok(row) => (Ok(row.seq), None),
+                            Err(error) => (
+                                Err(send_failure_text("发送", &error)),
+                                error.code().map(str::to_owned),
+                            ),
+                        },
+                        None => (Err("本地内核不可用".to_owned()), None),
+                    },
+                    Err(interrupt) => {
+                        if let Some(core) = self.core.as_mut() {
+                            let _ = core.fail_send_interrupted(&client_msg_id);
+                        }
+                        (
+                            Err(format!(
+                                "{}（已标记失败，可重试）",
+                                interrupt_text(interrupt, "发送")
+                            )),
+                            None,
+                        )
+                    }
+                };
+                self.pump_core_events();
+                self.emit(WorkerEvent::SendSettled {
+                    client_msg_id,
+                    result,
+                    error_code,
+                });
+            }
+            SendJobKind::Retry => {
+                let result = match outcome {
+                    Ok(inner) => match self.core.as_mut() {
+                        Some(core) => match core.finish_send(&client_msg_id, inner) {
+                            Ok(_) => Ok(()),
+                            Err(error) => Err(send_failure_text("重试", &error)),
+                        },
+                        None => Err("本地内核不可用".to_owned()),
+                    },
+                    Err(interrupt) => {
+                        // 重试已把 failed 行抬回 pending：中断后再置 failed，保留重试入口。
+                        if let Some(core) = self.core.as_mut() {
+                            let _ = core.fail_send_interrupted(&client_msg_id);
+                        }
+                        Err(interrupt_text(interrupt, "重试"))
+                    }
+                };
+                self.pump_core_events();
+                self.emit(WorkerEvent::RetrySettled(result));
+            }
+        }
+        self.event_request_id = 0;
+    }
+
+    fn apply_mark_read_outcome(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        view_id: ConversationId,
+        read_seq: i64,
+        outcome: Guarded<()>,
+    ) {
+        if epoch != self.signal.session_epoch() {
+            return;
+        }
+        self.event_epoch = epoch;
+        self.event_request_id = request_id;
+        let error = match outcome {
+            Ok(inner) => match self.core.as_mut() {
+                Some(core) => match core.finish_report_read(inner) {
+                    Ok(()) => None,
+                    Err(error) => Some(error.to_string()),
+                },
+                None => Some("本地内核不可用".to_owned()),
+            },
+            Err(interrupt) => Some(interrupt_text(interrupt, "已读上报")),
+        };
+        self.pump_core_events();
+        self.emit(WorkerEvent::ReadReported {
+            view_id,
+            read_seq,
+            error,
+        });
+        self.event_request_id = 0;
+    }
+}

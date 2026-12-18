@@ -1,0 +1,18 @@
+[package]
+name = "pod-math"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Pod App 公式适配层：latex-rust 3.0.3（vendor）→ egui::Shape + 基线/缓存/颜色角色"
+publish = false
+
+[lib]
+name = "pod_math"
+path = "src/lib.rs"
+
+[dependencies]
+# 版本要求必须与 vendor/latex-rust 的 package.version 一致（根 Cargo.toml 的
+# `[patch.crates-io]` 把 crates.io 来源替换成本地 vendor 目录）。
+latex-rust = { version = "3.0.3", features = ["egui"] }
+# U-01 冻结 0.38：vendor crate 的 egui/epaint 已 pin 到 0.38（见 VENDOR.md）。
+egui = "0.38"

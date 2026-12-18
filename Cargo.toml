@@ -1,0 +1,28 @@
+# Pod App Rust 重构 · 根 workspace（N7，P1 起）
+#
+# 只承担 workspace 聚合：共享 Cargo.lock 与统一的 target 目录；
+# 各成员 crate（pod-core / pod-app-win / pod-math）自身的 [package]/[dependencies] 配置保持不变。
+# 工具链：各成员目录下已有 rust-toolchain.toml（同为 1.100.1），版本分叉风险已消除。
+# 依据：docs/pod-app/rust-rewrite/core/01-内核架构与API.md；P1 计划见 docs/pod-app/rust-rewrite/P1-开工计划.md。
+
+[workspace]
+members = ["pod-core", "pod-app-win", "pod-math"]
+resolver = "2"
+
+# 公式引擎：latex-rust 3.0.3 对 egui/epaint 用精确 pin（=0.36.2），下游无法用
+# 版本区间放宽，必须把 crates.io 来源替换成本地 vendor（只改 manifest 的两行
+# egui/epaint pin 到 0.38，0 处 Rust 源码修补；依据 desktop/08 §3.2）。
+# 升级流程见 project-dev/pod-math/README.md 与 vendor/latex-rust/VENDOR.md。
+[patch.crates-io]
+latex-rust = { path = "vendor/latex-rust" }
+
+# 构建瘦身（2026-12-13）：dev 只保留行号级调试信息，依赖不带调试信息。
+# - panic 回溯仍有 文件:行号；运行时检查/overflow-check/debug_assertions 不受影响；
+# - 需要完整局部变量时用 `CARGO_PROFILE_DEV_DEBUG=2` 临时覆盖，不改本文件；
+# - 只作用于本 workspace，不写进用户全局 cargo config（避免影响其它项目/交叉编译）。
+# 参见：tmp 调研与 1.0.0 收尾批次记录。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

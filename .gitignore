@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+**/target/
+pod-app-win/builds/
+
+# Local config/secrets
+*.local.toml
+.env
+*.log
+.DS_Store
+Thumbs.db
+
+# build release artifacts (not tracked)
+/release/
