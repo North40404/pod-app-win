@@ -38,7 +38,7 @@ use crate::crypto::{
 };
 use crate::db::{
     self, ConversationUpsert, DbOptions, LocalDb, MessageRow, MessageState, OptimisticMessage,
-    PendingMessage, Settlement, SyncPhase as DbSyncPhase,
+    PendingMessage, Settlement, SyncPhase as DbSyncPhase, WindowStateRow,
 };
 use crate::error::CoreError;
 use crate::messages::{self, ClientMsgId};
@@ -47,16 +47,19 @@ use crate::moments::{
     snapshot_from_ref, validate_create, validate_moment_id, validate_moment_text,
 };
 use crate::net::{
-    ApiClient, AuthSession, CreateAgentRequest, DeviceInfo, DeviceRequestApproveResponse,
-    DeviceRequestCreateRequest, DeviceRequestStatus, HttpTransport, MessageAnchor, RecoveryProof,
-    ReqwestTransport, SessionInfo, SyncResponse, UpdateAgentRequest, dto::DeviceRegistration,
-    dto::RegisterRequest,
+    ATTACHMENT_CLEANUP_SCOPES, AccountProfile, AddGroupMemberRequest, ApiClient,
+    AttachmentCleanupPreview, AttachmentCleanupResult, AttachmentUsage, AuthSession,
+    CreateAgentRequest, CreateGroupRequest, DeviceInfo, DeviceRequestApproveResponse,
+    DeviceRequestCreateRequest, DeviceRequestStatus, GroupSettings, GroupSettingsPatch,
+    HttpTransport, InfoLimits, MessageAnchor, RecoveryProof, RenameGroupRequest, ReqwestTransport,
+    SessionInfo, SyncResponse, UpdateAgentRequest, UpdateProfileRequest, UploadAttachmentResponse,
+    dto::DeviceRegistration, dto::RegisterRequest,
 };
 use crate::protocol::errors::{ErrorDetails, codes};
 use crate::protocol::frames::StateReason;
 use crate::protocol::types::{
-    ConversationListResponse, Message, ReplyRef, Role, SendMessageRequest, SendMessageResponse,
-    Sender, SenderKind,
+    AttachmentKind, ConversationListResponse, Message, MessageAttachment, Role, SendMessageRequest,
+    SendMessageResponse, Sender, SenderKind,
 };
 use crate::sync::SseClientConfig;
 use crate::sync::{
@@ -73,10 +76,15 @@ use super::enrollment::{
     STATE_PENDING, STATE_REJECTED, is_terminal_state,
 };
 use super::event::{Event, SessionState};
+use super::message_context::{
+    MessageContextFetchOutcome, MessageContextHandle, MessageContextWindow, build_context_messages,
+    context_error_code, empty_context_window,
+};
 use super::net::{
-    AuthOutcome, CoreNetwork, LoginOutcome, META_ACCOUNT_ID, META_DEVICE_ID, META_KEY_ID,
-    META_SERVER_ORIGIN, is_usable_stored_identity, load_stored_identity, normalize_device_platform,
-    send_request_from_row, upsert_from_conversation, upsert_from_sync,
+    AuthOutcome, CoreNetwork, LoginOutcome, META_ACCOUNT_ID, META_ACCOUNT_PROFILE, META_DEVICE_ID,
+    META_KEY_ID, META_SERVER_ORIGIN, is_usable_stored_identity, load_account_profile,
+    load_stored_identity, normalize_device_platform, send_request_from_row,
+    upsert_from_conversation, upsert_from_sync,
 };
 use super::query::{CoreIdentity, Diagnostics, EarlierPage, Query, QueryOutcome, Snapshot};
 
@@ -85,6 +93,52 @@ pub const EVENT_QUEUE_LIMIT: usize = 4096;
 
 /// 单次查询分页条数上限（草案 §4.5 冻结）。
 pub const MAX_QUERY_LIMIT: u32 = crate::protocol::MAX_PAGE_LIMIT;
+
+/// task-4：每会话自动同步/回填窗口默认条数（不是 cache.message_window=500）。
+pub const SYNC_WINDOW_MESSAGES: i64 = 200;
+
+/// task-4：一次 warm-start 的结果（host 只读，不读/算水位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmStartOutcome {
+    pub conversation_id: String,
+    pub fetched: u32,
+    pub applied: u32,
+    pub head_seq: Option<i64>,
+    pub last_seq: i64,
+    pub recv_seq: i64,
+    pub synced_seq: i64,
+    pub local_floor_seq: i64,
+    pub stale: bool,
+}
+
+impl WarmStartOutcome {
+    fn stale(conversation_id: &str) -> Self {
+        Self {
+            conversation_id: conversation_id.to_owned(),
+            fetched: 0,
+            applied: 0,
+            head_seq: None,
+            last_seq: 0,
+            recv_seq: 0,
+            synced_seq: 0,
+            local_floor_seq: 0,
+            stale: true,
+        }
+    }
+}
+
+/// task-4：显式按需回源更早一页的结果（独立于本地分页 has_more）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OlderHistoryOutcome {
+    pub conversation_id: String,
+    pub fetched: u32,
+    pub applied: u32,
+    pub head_seq: Option<i64>,
+    pub tail_seq: Option<i64>,
+    pub local_floor_seq: i64,
+    pub server_has_more: bool,
+    pub retained_from_seq: Option<i64>,
+}
 
 /// 本地缺口对账节流间隔（D-BF10，默认 30s；`docs/pod-app-android/14-M4契约.md` §1.2）。
 ///
@@ -110,6 +164,8 @@ pub fn attachments_cache_dir(data_dir: impl AsRef<std::path::Path>) -> std::path
 pub struct Core {
     config: CoreConfig,
     identity: CoreIdentity,
+    /// 最近一次认证/资料更新/`/sync` 返回的本人资料；随 `meta.account_profile_json` 持久化。
+    account_profile: Option<AccountProfile>,
     db: LocalDb,
     index: MessageIndex,
     events: VecDeque<Event>,
@@ -146,6 +202,10 @@ pub struct Core {
     /// 本地缺口对账（D-BF10）：已投递缺口 `(conversation_id, after_seq, until_seq)` → 投递时间。
     /// 同一缺口 30s 内不重复投递；已消失的缺口在下一次扫描时清除。
     reconcile_gap_emitted: HashMap<(String, i64, i64), Instant>,
+    /// 最近一次 /info.limits 缓存（None = 用默认兜底；`from_server=false`）。
+    attachment_limits: Option<InfoLimits>,
+    /// 最近一次上传响应/GET usage 的缓存（None = 未知，getter 返回零值）。
+    attachment_usage: Option<AttachmentUsage>,
 }
 
 /// 鉴权附件下载句柄（M4 附件下载异步化基础设施；`docs/pod-app-android/14-M4契约.md` §2.2）。
@@ -229,6 +289,107 @@ pub enum SendAttempt {
     },
 }
 
+/// 上传限制/使用量快照（attachment-send-contract §5.4；core 唯一缓存，FFI 只投影）。
+///
+/// `from_server=false` 表示尚未 refresh /info，四个数值是协议默认兜底（不阻塞上传）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentLimitsSnapshot {
+    /// 单文件上限（字节）。
+    pub file_max_bytes: u64,
+    /// 账号聊天附件配额（字节）。
+    pub attachment_quota_bytes: u64,
+    /// pending 附件 TTL（毫秒）。
+    pub attachment_pending_ttl_ms: u64,
+    /// 单条消息附件数上限。
+    pub max_attachments_per_message: u32,
+    /// 是否来自服务端 /info（false = 默认兜底）。
+    pub from_server: bool,
+}
+
+impl Default for AttachmentLimitsSnapshot {
+    fn default() -> Self {
+        Self {
+            file_max_bytes: u64::try_from(crate::net::DEFAULT_FILE_MAX_BYTES).unwrap_or(0),
+            attachment_quota_bytes: u64::try_from(crate::net::DEFAULT_ATTACHMENT_QUOTA_BYTES)
+                .unwrap_or(0),
+            attachment_pending_ttl_ms: u64::try_from(crate::net::DEFAULT_ATTACHMENT_PENDING_TTL_MS)
+                .unwrap_or(0),
+            max_attachments_per_message: crate::net::DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE,
+            from_server: false,
+        }
+    }
+}
+
+impl AttachmentLimitsSnapshot {
+    fn from_info(limits: &InfoLimits) -> Self {
+        // 契约 §6.1：/info.limits 缺字段 → 该字段回退协议默认（非 0），from_server 仍 true。
+        let defaults = Self::default();
+        let positive_u64 = |value: i64, fallback: u64| {
+            if value > 0 {
+                u64::try_from(value).unwrap_or(fallback)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            file_max_bytes: positive_u64(limits.file_max_bytes, defaults.file_max_bytes),
+            attachment_quota_bytes: positive_u64(
+                limits.attachment_quota_bytes,
+                defaults.attachment_quota_bytes,
+            ),
+            attachment_pending_ttl_ms: positive_u64(
+                limits.attachment_pending_ttl_ms,
+                defaults.attachment_pending_ttl_ms,
+            ),
+            max_attachments_per_message: if limits.max_attachments_per_message > 0 {
+                limits.max_attachments_per_message
+            } else {
+                defaults.max_attachments_per_message
+            },
+            from_server: true,
+        }
+    }
+}
+
+/// 锁外流式上传句柄：短锁取得 ApiClient + 认证代次，网络期间不持 Core 锁。
+///
+/// 由 [`Core::attachment_upload_handle`] 构造；失败/成功统一由调用方核对 generation 后提交。
+#[derive(Clone)]
+pub struct AttachmentUploadHandle {
+    client: ApiClient,
+    generation: u64,
+}
+
+impl AttachmentUploadHandle {
+    /// 创建句柄时捕获的认证代次。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 流式上传一文件（旧 upload_attachment 的 streaming 版本）。
+    ///
+    /// 不持 Core 锁；progress 为节流后 0..=total；cancel 触发或 drop future 中止。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_file(
+        &self,
+        file_name: &str,
+        source_path: &std::path::Path,
+        upload_id: Option<&str>,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancelToken,
+    ) -> Result<UploadAttachmentResponse, CoreError> {
+        self.client
+            .upload_attachment_file(file_name, source_path, upload_id, progress, cancel)
+            .await
+    }
+
+    /// best-effort 删除 pending 附件（取消/移除 Ready 后；调用方忽略 404）。
+    pub async fn delete_pending(&self, file_id: &str) -> Result<(), CoreError> {
+        self.client.delete_attachment(file_id).await
+    }
+}
+
 impl Core {
     /// 启动内核（打开 `config.profile_db_path()` 账号库）。
     ///
@@ -274,11 +435,13 @@ impl Core {
             );
         }
         db.set_sync_phase(DbSyncPhase::Idle)?;
+        let account_profile = load_account_profile(&db)?;
         let (sender, receiver) = mpsc::channel();
         let initial_identity = identity.clone();
         let mut core = Self {
             config,
             identity,
+            account_profile,
             db,
             index: MessageIndex::new(),
             events: VecDeque::new(),
@@ -299,6 +462,8 @@ impl Core {
             pending_enrollments: HashMap::new(),
             reconcile_last_scan: None,
             reconcile_gap_emitted: HashMap::new(),
+            attachment_limits: None,
+            attachment_usage: None,
         };
         // CORE-07：启动从 DB 已确认消息重建分类器镜像（pending 无 message_id，不进入索引）。
         for (message_id, conversation_id, seq) in core.db.message_index_entries()? {
@@ -367,6 +532,8 @@ impl Core {
         self.cancel.cancel();
         self.stop_sync();
         self.session.clear();
+        self.attachment_limits = None;
+        self.attachment_usage = None;
         self.last_phase = ConnectionPhase::Offline;
         self.db.set_sync_phase(DbSyncPhase::Idle)?;
         self.emit(Event::Shutdown);
@@ -443,6 +610,7 @@ impl Core {
                     attachments,
                     mentions,
                     reply_to_id,
+                    reply_to_seq: None,
                     sender: Sender {
                         kind: SenderKind::Account,
                         id: Some(self.identity.account_id.clone()),
@@ -466,17 +634,74 @@ impl Core {
         }
     }
 
+    /// 解析可引用 target（H-4 权威校验）：须同会话、已 synced、非 system、message_id 非空、seq>0；
+    /// 否则 `invalid_reply`。空/修剪后为空的 id 返回 None（没有引用）。
+    fn resolve_reply_pointer(
+        &self,
+        conversation_id: &str,
+        reply_to_id: &str,
+    ) -> Result<Option<(String, i64)>, CoreError> {
+        let target_id = reply_to_id.trim();
+        if target_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(target) = self.db.message_by_message_id(target_id)? else {
+            return Err(invalid_reply(
+                "被引用的消息不存在或不属于本会话（草案 §4.2）",
+            ));
+        };
+        let Some(message_id) = target.message_id.clone() else {
+            return Err(invalid_reply("被引用的消息尚未确认（草案 §4.2）"));
+        };
+        if target.conversation_id != conversation_id
+            || target.state != MessageState::Synced
+            || target.sender.kind == SenderKind::System
+            || message_id.is_empty()
+            || target.seq <= 0
+        {
+            return Err(invalid_reply(
+                "被引用的消息不存在、未确认、为系统消息或不属于本会话（草案 §4.2）",
+            ));
+        }
+        Ok(Some((message_id, target.seq)))
+    }
+
     /// 乐观追加一条本地消息（消息 + outbox 单事务 → 发 `MessageAppended`）。
     ///
     /// 校验：正文/附件（`messages::validate_outgoing`）、`clientMsgId` 格式；会话必须已由
     /// 结构同步登记（否则返回 `NotReady`，避免用猜测的会话类型建行）。
+    /// Windows `Command::SendText` 的 reply 指针走 best-effort 回填 seq；
+    /// `prepare_send_with_attachments` 仍会做权威 H-4 校验与拒绝。
     pub fn append_local_message(
         &mut self,
-        input: OptimisticMessage,
+        mut input: OptimisticMessage,
     ) -> Result<PendingMessage, CoreError> {
         self.ensure_running()?;
         messages::validate_outgoing(&input.text, &input.attachments).map_err(map_message_error)?;
         ClientMsgId::parse(input.client_msg_id.clone()).map_err(map_message_error)?;
+        let normalized_reply = input
+            .reply_to_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        match normalized_reply {
+            Some(id) => {
+                input.reply_to_id = Some(id);
+                if input.reply_to_seq.is_none()
+                    && let Ok(Some((_, seq))) = self.resolve_reply_pointer(
+                        &input.conversation_id,
+                        input.reply_to_id.as_deref().unwrap_or_default(),
+                    )
+                {
+                    input.reply_to_seq = Some(seq);
+                }
+            }
+            None => {
+                input.reply_to_id = None;
+                input.reply_to_seq = None;
+            }
+        }
         if self.db.get_conversation(&input.conversation_id)?.is_none() {
             return Err(not_ready(format!(
                 "会话 {} 未登记（先应用结构同步）",
@@ -783,13 +1008,41 @@ impl Core {
                 self.record(&mut produced, Event::SyncStateChanged { rev, reason });
             }
             SyncEvent::BackfillNeeded(request) => {
-                self.record(&mut produced, Event::BackfillNeeded(request));
+                let state = self.db.window_state(&request.conversation_id)?;
+                let pending = state.as_ref().is_some_and(|state| state.is_warm_pending());
+                let window_policy_active = state
+                    .as_ref()
+                    .is_some_and(|state| state.is_windowed() || state.is_cleared());
+                let recv = self
+                    .db
+                    .cursor(&request.conversation_id)?
+                    .map_or(0, |cursor| cursor.recv_seq);
+                let gap_len = request.until_seq.saturating_sub(recv);
+                let server_cleaned_prefix = state.as_ref().is_some_and(|state| {
+                    state.server_retained_from_seq > 0
+                        && state.server_retained_from_seq.saturating_sub(1) > recv
+                });
+                // 未初始化/无行 = 旧 legacy 测试/升级前无状态：保持旧 backfill 路径（迁移已给旧库补 windowed）。
+                if !pending
+                    && (server_cleaned_prefix
+                        || (window_policy_active && gap_len > SYNC_WINDOW_MESSAGES))
+                {
+                    self.db.mark_window_warm_pending(
+                        &request.conversation_id,
+                        request.until_seq,
+                        db::now_ms(),
+                    )?;
+                } else if !pending {
+                    self.record(&mut produced, Event::BackfillNeeded(request));
+                }
             }
             SyncEvent::AuthRequired { reason } => {
                 // SSE 终态（device_revoked / token 轮换 / 401 / closed）与命令 401 走同一失效语义：
                 // 清内存 token、尽力删 SecretStore token、停同步（并排空旧队列）→ 阶段 Offline
                 // → 向外发 AuthRequired。
                 self.session.clear();
+                self.attachment_limits = None;
+                self.attachment_usage = None;
                 self.remove_persisted_token_best_effort();
                 self.stop_sync();
                 self.auth_invalidated = true;
@@ -906,6 +1159,8 @@ impl Core {
         let transport = Arc::new(ReqwestTransport::new(&self.config.http)?);
         self.stop_sync();
         self.session.clear();
+        self.attachment_limits = None;
+        self.attachment_usage = None;
         self.auth_invalidated = true;
         // 旧服务器的持久化 token 一并清理；失败只告警（启动不读回 token，内存会话已清）。
         self.remove_persisted_token_best_effort_for(&previous_origin);
@@ -1064,6 +1319,54 @@ impl Core {
         Ok(outcome)
     }
 
+    /// 更新本人资料（`PATCH /auth/me`）：`nickname` / `avatar` 至少一个（`None` = 不改）。
+    ///
+    /// 成功：把服务端返回的新 `AccountProfile` 写入本地缓存（内存 + `meta.account_profile_json`）
+    /// 并原样返回；本地校验/网络/服务端任一失败均不改缓存。昵称归一（trim / 空值回退默认值）
+    /// 与头像（空串清空）语义由服务端负责；401 走统一 `AuthRequired` 出口。
+    pub async fn update_profile(
+        &mut self,
+        nickname: Option<&str>,
+        avatar: Option<&str>,
+    ) -> Result<AccountProfile, CoreError> {
+        self.ensure_running()?;
+        if nickname.is_none() && avatar.is_none() {
+            return Err(invalid_request(
+                "至少提供一个要修改的字段（nickname / avatar）",
+            ));
+        }
+        let request = UpdateProfileRequest {
+            nickname: nickname.map(str::to_owned),
+            avatar: avatar.map(str::to_owned),
+        };
+        let client = self.api_client()?;
+        let profile = match client.update_profile(&request).await {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.note_net_error("net.profile.update", &error);
+                return Err(error);
+            }
+        };
+        self.store_account_profile(&profile)?;
+        tracing::info!(account_id = %profile.account_id, "本人资料已更新");
+        Ok(profile)
+    }
+
+    /// 最近一次认证/资料更新/`/sync` 得到的本人资料（本地缓存；不重新联网）。
+    #[must_use]
+    pub fn account_profile(&self) -> Option<&AccountProfile> {
+        self.account_profile.as_ref()
+    }
+
+    /// 持久化并更新内存里的本人 `AccountProfile`（成功后才是新的；写库失败保持旧内存值）。
+    fn store_account_profile(&mut self, profile: &AccountProfile) -> Result<(), CoreError> {
+        let raw = serde_json::to_string(profile).map_err(|error| {
+            CoreError::Storage(format!("保存本地 AccountProfile 失败：{error}"))
+        })?;
+        self.db.meta_set(META_ACCOUNT_PROFILE, &raw)?;
+        self.account_profile = Some(profile.clone());
+        Ok(())
+    }
     /// 挑战登录与密码登录共用的设备身份加载链：meta → usable → origin 匹配 → KeyStore → DeviceKey。
     ///
     /// 无绑定/身份不可用/换服务器/key 丢失 → `Ok(None)`（LoginOutcome::DeviceNotRegistered）；
@@ -1658,9 +1961,13 @@ impl Core {
             }
         }
         self.session.clear();
+        self.attachment_limits = None;
+        self.attachment_usage = None;
         let origin = self.config.server.base_url.trim_end_matches('/').to_owned();
         self.remove_persisted_token_best_effort_for(&origin);
         self.stop_sync();
+        // I-06：登出后窗口 remote 状态（server_retained_from_seq/remote_has_more）不得带入下一次会话。
+        self.db.clear_window_remote(db::now_ms())?;
         self.auth_invalidated = true;
         self.reset_sync_phase_to_offline();
         self.emit_session_state(false);
@@ -1688,6 +1995,8 @@ impl Core {
         self.ensure_running()?;
         self.stop_sync();
         self.session.clear();
+        self.attachment_limits = None;
+        self.attachment_usage = None;
         self.last_phase = ConnectionPhase::Offline;
         self.auth_invalidated = true;
 
@@ -1717,6 +2026,7 @@ impl Core {
         // 3) 内存态归零（保留 net/config/注入的 store；身份回初始占位）。
         self.index = MessageIndex::new();
         self.identity = self.initial_identity.clone();
+        self.account_profile = None;
         self.request_seq = 0;
         for _ in self.sync_events.try_iter() {}
         self.events.clear();
@@ -1741,7 +2051,7 @@ impl Core {
         text: &str,
         client_msg_id: &str,
     ) -> Result<MessageRow, CoreError> {
-        self.send_message_inner(conversation_id, text, client_msg_id, None)
+        self.send_message_inner(conversation_id, text, client_msg_id, None, &[])
             .await
     }
 
@@ -1758,8 +2068,50 @@ impl Core {
         client_msg_id: &str,
         reply_to_id: Option<&str>,
     ) -> Result<MessageRow, CoreError> {
-        self.send_message_inner(conversation_id, text, client_msg_id, reply_to_id)
+        self.send_message_inner(conversation_id, text, client_msg_id, reply_to_id, &[])
             .await
+    }
+
+    /// 发送文本 + 已上传的 chat 附件引用（attachment-send-contract §5.2/§5.4）。
+    ///
+    /// `attachments` 是 Ready 上传项的 MessageAttachment 快照（kind=chat、file id、name/size/mime
+    /// 来自 upload 200）；请求只带 {kind,id} 引用。text 可空但 text+attachments 不可同时为空。
+    /// 重试走既有 retry_send：从本地行 attachments/clientMsgId 重建请求，不重新上传。
+    pub async fn send_text_with_attachments(
+        &mut self,
+        conversation_id: &str,
+        text: &str,
+        client_msg_id: &str,
+        reply_to_id: Option<&str>,
+        attachments: &[MessageAttachment],
+    ) -> Result<MessageRow, CoreError> {
+        self.send_message_inner(
+            conversation_id,
+            text,
+            client_msg_id,
+            reply_to_id,
+            attachments,
+        )
+        .await
+    }
+
+    /// send_text_with_attachments 的同义别名（core 内/Windows 直连命名）。
+    pub async fn send_message_with_attachments(
+        &mut self,
+        conversation_id: &str,
+        text: &str,
+        client_msg_id: &str,
+        reply_to_id: Option<&str>,
+        attachments: &[MessageAttachment],
+    ) -> Result<MessageRow, CoreError> {
+        self.send_text_with_attachments(
+            conversation_id,
+            text,
+            client_msg_id,
+            reply_to_id,
+            attachments,
+        )
+        .await
     }
 
     /// 发送内部实现（`reply_to_id` 为 `None` 即普通发送；对已存在的 `clientMsgId` 行，
@@ -1770,8 +2122,15 @@ impl Core {
         text: &str,
         client_msg_id: &str,
         reply_to_id: Option<&str>,
+        attachments: &[MessageAttachment],
     ) -> Result<MessageRow, CoreError> {
-        match self.prepare_send(conversation_id, text, client_msg_id, reply_to_id)? {
+        match self.prepare_send_with_attachments(
+            conversation_id,
+            text,
+            client_msg_id,
+            reply_to_id,
+            attachments,
+        )? {
             SendAttempt::Settled(row) => Ok(row),
             SendAttempt::Network {
                 client,
@@ -1784,9 +2143,7 @@ impl Core {
         }
     }
 
-    /// 发送的本地准备阶段（FLOW-PERF-01）：校验/幂等/乐观落库（新消息时）/构造请求。
-    /// **不等待网络**。返回 `SendAttempt::Network` 后由宿主在网络 runtime 的独立任务里跑
-    /// `client.send_message`，结果回 [`Core::finish_send`] 结算（同 clientMsgId 幂等）。
+    /// 发送的本地准备阶段（FLOW-PERF-01；旧 text-only 签名/语义不变）：等价 attachments=[]。
     pub fn prepare_send(
         &mut self,
         conversation_id: &str,
@@ -1794,12 +2151,46 @@ impl Core {
         client_msg_id: &str,
         reply_to_id: Option<&str>,
     ) -> Result<SendAttempt, CoreError> {
+        self.prepare_send_with_attachments(conversation_id, text, client_msg_id, reply_to_id, &[])
+    }
+
+    /// 带附件引用的本地准备阶段（attachment-send-contract §3.3/§5.2）：**不等待网络**。
+    ///
+    /// - 新消息：validate_outgoing(text, attachments) + chat-only/32hex/不重复/≤10 校验；
+    /// - 乐观行快照=上传 200 的 MessageAttachment（name/size/mime），请求体仍只序列化
+    ///   AttachmentRef {kind,id}（send_request_from_row 不含 name/size/mime）；
+    /// - 已存在 clientMsgId 行（幂等重试）：一律以本地行的 attachments/reply_to 为准，忽略
+    ///   本次传入的 attachments（保证同 key 重试体一致；重试不重新上传）。
+    pub fn prepare_send_with_attachments(
+        &mut self,
+        conversation_id: &str,
+        text: &str,
+        client_msg_id: &str,
+        reply_to_id: Option<&str>,
+        attachments: &[MessageAttachment],
+    ) -> Result<SendAttempt, CoreError> {
         self.ensure_running()?;
         let client = self.api_client()?;
         self.session.require_token()?;
         ClientMsgId::parse(client_msg_id).map_err(map_message_error)?;
 
-        let message = if let Some(existing) = self.db.message_by_client_msg_id(client_msg_id)? {
+        let mut legacy_reply_seq: Option<i64> = None;
+        let mut message = if let Some(existing) = self.db.message_by_client_msg_id(client_msg_id)? {
+            // 先校验 legacy 指针，再决定是否 requeue（invalid_reply 不得把 failed 行改成 pending）。
+            if matches!(existing.state, MessageState::Pending | MessageState::Failed)
+                && existing.reply_to_seq.is_none()
+                && let Some(reply_id) = existing
+                    .reply_to_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                legacy_reply_seq = Some(
+                    self.resolve_reply_pointer(conversation_id, reply_id)?
+                        .ok_or_else(|| invalid_reply("被引用的消息非法（草案 §4.2）"))?
+                        .1,
+                );
+            }
             match existing.state {
                 MessageState::Synced => return Ok(SendAttempt::Settled(existing)),
                 MessageState::Abandoned => {
@@ -1821,30 +2212,28 @@ impl Core {
                 }
             }
         } else {
-            messages::validate_outgoing(text, &[]).map_err(map_message_error)?;
-            // 引用目标：必须在本地且属本会话（草案 §4.2/§4.3 `invalid_reply`）。
-            let reply_to_id = match reply_to_id.map(str::trim).filter(|id| !id.is_empty()) {
-                Some(target_id) => {
-                    let target = self.db.message_by_message_id(target_id)?;
-                    if target
-                        .as_ref()
-                        .is_none_or(|target| target.conversation_id != conversation_id)
-                    {
-                        return Err(invalid_reply(
-                            "被引用的消息不存在或不属于本会话（草案 §4.2）",
-                        ));
-                    }
-                    Some(target_id.to_owned())
-                }
+            messages::validate_outgoing(text, attachments).map_err(map_message_error)?;
+            validate_chat_attachment_refs(attachments)?;
+            // 引用目标：必须在本地、属本会话、已 synced、非 system 且 seq>0（H-4 权威校验）。
+            let reply_pointer = match reply_to_id.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(target_id) => Some(
+                    self.resolve_reply_pointer(conversation_id, target_id)?
+                        .ok_or_else(|| invalid_reply("被引用的消息非法（草案 §4.2）"))?,
+                ),
                 None => None,
+            };
+            let (reply_to_id, reply_to_seq) = match reply_pointer {
+                Some((message_id, seq)) => (Some(message_id), Some(seq)),
+                None => (None, None),
             };
             let input = OptimisticMessage {
                 conversation_id: conversation_id.to_owned(),
                 client_msg_id: client_msg_id.to_owned(),
                 text: text.to_owned(),
-                attachments: Vec::new(),
+                attachments: attachments.to_vec(),
                 mentions: Vec::new(),
                 reply_to_id,
+                reply_to_seq,
                 sender: Sender {
                     kind: SenderKind::Account,
                     id: Some(self.identity.account_id.clone()),
@@ -1859,17 +2248,13 @@ impl Core {
                 "clientMsgId {client_msg_id} 已用于另一个会话（幂等域冲突）"
             )));
         }
-        let reply_to = match &message.reply_to_id {
-            Some(message_id) => self
-                .db
-                .message_by_message_id(message_id)?
-                .map(|target| ReplyRef {
-                    message_id: message_id.clone(),
-                    seq: target.seq,
-                }),
-            None => None,
-        };
-        let request = send_request_from_row(&message, reply_to);
+        // legacy 查到的 seq 仅内存补（不写 DB）；请求仍以 row 的 (reply_to_id, seq) 为唯一来源。
+        if message.reply_to_seq.is_none()
+            && let Some(seq) = legacy_reply_seq
+        {
+            message.reply_to_seq = Some(seq);
+        }
+        let request = send_request_from_row(&message);
         Ok(SendAttempt::Network {
             client,
             conversation_id: conversation_id.to_owned(),
@@ -1893,8 +2278,20 @@ impl Core {
             message_id: response.message.message_id.clone(),
             seq: response.message.seq,
             at_ms: response.message.at,
+            reply_to: response.message.reply_to.clone(),
         };
         let settled = self.db.settle_optimistic(&settlement, db::now_ms())?;
+        // 服务端响应回填 name/size/mime（attachment-send-contract §3.1）：与本地 upload 200
+        // 快照有差异时以服务端响应覆盖；纯文本响应为空且本地也空时无写入。
+        let settled = if settled.attachments != response.message.attachments {
+            self.db.update_message_attachments(
+                settled.id,
+                &settled.conversation_id,
+                &response.message.attachments,
+            )?
+        } else {
+            settled
+        };
         self.db.mark_outbox_done(client_msg_id)?;
         self.index.record(&response.message);
         self.emit(Event::MessageUpdated {
@@ -1943,7 +2340,7 @@ impl Core {
             .as_ref()
             .is_some_and(|conversation| conversation.is_hidden());
         let previous_last_seq = previous.map_or(0, |conversation| conversation.last_seq);
-        self.db.upsert_conversation(input)?;
+        let _was_new = self.db.upsert_conversation_seed_window(input)?;
         if was_hidden && input.last_seq > previous_last_seq {
             self.db
                 .set_conversation_hidden(&input.conversation_id, None)?;
@@ -2058,20 +2455,26 @@ impl Core {
             tracing::warn!(doc_rev = doc.rev, local_rev, "sync 文档 rev 回退，忽略");
             return Ok(local_rev);
         }
+        // 服务器在 PATCH /auth/me 成功时 bump rev 并在 /sync 带新 account（其它设备也可见）；
+        // 只接受与当前会话 accountId 一致的快照，避免异常响应污染本地缓存。
+        if let Some(account) = doc.account.as_ref()
+            && !account.account_id.is_empty()
+            && account.account_id == self.identity.account_id
+            && self.account_profile.as_ref() != Some(account)
+        {
+            self.store_account_profile(account)?;
+        }
         let now = db::now_ms();
         if full_resync {
             let cleared = self.db.reset_messages_for_full_resync()?;
+            // I-06：full resync 时清 remote 缓存；新 doc 的会话随后重新 mark warm_pending。
+            self.db.clear_window_remote(now)?;
             self.index.clear();
-            if let Some(sync) = &self.sync
-                && let Ok(mut cursors) = sync.cursors().lock()
-            {
-                cursors.reset_recv_for_full_resync();
-            }
             self.reconcile_last_scan = None;
             self.reconcile_gap_emitted.clear();
             tracing::info!(
                 cleared,
-                "full_resync_needed：已重置本地消息层（messages/recv_seq/rev），应用全量 sync 文档"
+                "full_resync_needed：已清本地消息并按结构 doc 重新 warm 窗口（不再 0→last 全量回填）"
             );
         }
         for conversation in &doc.conversations {
@@ -2082,6 +2485,20 @@ impl Core {
                 // /sync 不带 unread：只推进服务端 readSeq，不用本地不全消息覆盖已有 unread。
                 self.db
                     .apply_server_read_seq(&cursor.conversation_id, cursor.read_seq, now)?;
+            }
+        }
+        // I-03：fresh 新会话的 warm_pending 已在 apply_server_conversation 的
+        // upsert_conversation_seed_window 同一事务里 seed（不再依赖 prior_ids 列表）。
+        // full resync 时 doc 里的会话往往早已存在，需全部重新登记 pending。
+        if full_resync {
+            for conversation in &doc.conversations {
+                if conversation.last_seq > 0 {
+                    self.db.mark_window_warm_pending(
+                        &conversation.conversation_id,
+                        conversation.last_seq,
+                        now,
+                    )?;
+                }
             }
         }
         if response.truncated {
@@ -2226,6 +2643,15 @@ impl Core {
                     return Err(error);
                 }
             };
+            if let Some(retained_from_seq) = page.retained_from_seq {
+                self.db.note_server_retention(
+                    conversation_id,
+                    retained_from_seq,
+                    // after 方向的 has_more 表示“后面还有新消息”，不是 remote 更早状态（I-05）。
+                    None,
+                    db::now_ms(),
+                )?;
+            }
             let page_len = page.messages.len();
             fetched = fetched.saturating_add(u32::try_from(page_len).unwrap_or(u32::MAX));
             let mut messages = page.messages;
@@ -2286,6 +2712,20 @@ impl Core {
             cursor = last_seq;
         }
 
+        // C-01：server retainedFromSeq 已越过当前 recv（旧前缀被永久清理）时，不能把 recv 留在旧值，
+        // 否则 30s reconcile 会重复同一 gap；转入窗口 reset（warm_pending），由 warm-start 按 current U 提交。
+        let recv_now = self
+            .db
+            .cursor(conversation_id)?
+            .map_or(0, |cursor| cursor.recv_seq);
+        let server_cleaned_prefix = self.db.window_state(conversation_id)?.is_some_and(|state| {
+            state.server_retained_from_seq > 0
+                && state.server_retained_from_seq.saturating_sub(1) > recv_now
+        });
+        if server_cleaned_prefix {
+            self.db
+                .mark_window_warm_pending(conversation_id, until_seq, db::now_ms())?;
+        }
         Ok(BackfillOutcome {
             fetched,
             applied,
@@ -2297,6 +2737,284 @@ impl Core {
     // -----------------------------------------------------------------
     // 本地缺口对账（D-BF10；docs/pod-app-android/14-M4契约.md §1）
     // -----------------------------------------------------------------
+
+    /// task-4：读取待 warm-start 会话（core 是唯一窗口 state owner；host 只消费）。
+    pub fn pending_warm_starts(&self) -> Result<Vec<WindowStateRow>, CoreError> {
+        self.ensure_running()?;
+        Ok(self.db.pending_warm_starts()?)
+    }
+
+    /// task-4：latest 一页 warm-start。仅处理 warm_pending；generation 不符的迟回包丢弃（不写）。
+    /// 成功在一个 DB 事务里替换窗口并提交 R/S/F/pending；旧 messages < 实际 head 被删；
+    /// R/S=max(old,U_current)、F=head-1；read_seq/unread 不被改。
+    pub async fn warm_start_conversation(
+        &mut self,
+        conversation_id: &str,
+    ) -> Result<WarmStartOutcome, CoreError> {
+        self.ensure_running()?;
+        let state = self
+            .db
+            .window_state(conversation_id)?
+            .ok_or_else(|| not_ready("warm-start: 会话没有窗口状态"))?;
+        if !state.is_warm_pending() {
+            return Err(not_ready("warm-start: 会话不在 warm_pending"));
+        }
+        let expected_generation = state.generation;
+        let client = self.api_client()?;
+        self.session.require_token()?;
+        let page = match client
+            .list_messages(
+                conversation_id,
+                MessageAnchor::Latest,
+                SYNC_WINDOW_MESSAGES as u32,
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                if matches!(error, CoreError::AuthRequired { .. }) {
+                    self.note_net_error("net.warmstart", &error);
+                }
+                return Err(error);
+            }
+        };
+        // await 之后重读 state/generation：clear、full resync 或新一轮 pending 会使旧响应 stale。
+        let Some(after) = self.db.window_state(conversation_id)? else {
+            return Ok(WarmStartOutcome::stale(conversation_id));
+        };
+        if !after.is_warm_pending() || after.generation != expected_generation {
+            return Ok(WarmStartOutcome::stale(conversation_id));
+        }
+        let mut messages = page.messages;
+        messages.sort_by_key(|message| message.seq);
+        let head_seq = messages.iter().map(|message| message.seq).min();
+        let fetched = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+        let now = db::now_ms();
+        let commit = match self.db.commit_warm_start(
+            conversation_id,
+            expected_generation,
+            &messages,
+            head_seq,
+            page.retained_from_seq,
+            page.has_more,
+            &self.identity.account_id,
+            now,
+        ) {
+            Ok(commit) => commit,
+            Err(db::DbError::Invariant(message)) if message.contains("stale") => {
+                return Ok(WarmStartOutcome::stale(conversation_id));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for message in &messages {
+            self.index.record(message);
+        }
+        if let Some(sync) = &self.sync
+            && let Ok(mut cursors) = sync.cursors().lock()
+        {
+            cursors.mark_cleared(conversation_id, commit.recv_seq);
+        }
+        for message in &messages {
+            if let Some(row) = self.db.message_by_message_id(&message.message_id)? {
+                self.emit(Event::MessageAppended {
+                    message: Box::new(row),
+                    replay: true,
+                });
+            }
+        }
+        self.emit(Event::ConversationsChanged {
+            count: self.db.list_conversations(false, MAX_QUERY_LIMIT)?.len(),
+        });
+        Ok(WarmStartOutcome {
+            conversation_id: conversation_id.to_owned(),
+            fetched,
+            applied: commit.applied,
+            head_seq: commit.head_seq,
+            last_seq: commit.last_seq,
+            recv_seq: commit.recv_seq,
+            synced_seq: commit.synced_seq,
+            local_floor_seq: commit.local_floor_seq,
+            stale: false,
+        })
+    }
+
+    /// 历史引用只读上下文 begin（短锁）：校验参数、捕获 ApiClient/认证代次/账号与参数；
+    /// 不写 DB、不发事件、不联网。fetch 由调用方在 Core 锁外执行。
+    pub fn begin_message_context(
+        &self,
+        conversation_id: &str,
+        target_message_id: &str,
+        target_seq: i64,
+        limit: u32,
+    ) -> Result<MessageContextHandle, CoreError> {
+        self.ensure_running()?;
+        let target_id = target_message_id.trim();
+        if target_id.is_empty() {
+            return Err(invalid_request("target_message_id 不能为空"));
+        }
+        if target_seq < 1 {
+            return Err(invalid_request("target_seq 必须 ≥ 1"));
+        }
+        if target_seq == i64::MAX {
+            return Err(invalid_request("target_seq 过大（beforeSeq 溢出）"));
+        }
+        validate_limit(limit)?;
+        let client = self.api_client()?;
+        self.session.require_token()?;
+        Ok(MessageContextHandle {
+            client,
+            auth_generation: self.session.generation(),
+            account_id: self.identity.account_id.clone(),
+            conversation_id: conversation_id.to_owned(),
+            target_message_id: target_id.to_owned(),
+            target_seq,
+            limit,
+        })
+    }
+
+    /// 历史引用只读上下文 finish（短锁）：generation gate、AuthRequired 统一出口、
+    /// after 非 auth partial、transient 组装；不写 DB/不发普通事件（仅 AuthRequired 例外）。
+    pub fn finish_message_context(
+        &mut self,
+        handle: &MessageContextHandle,
+        outcome: MessageContextFetchOutcome,
+    ) -> Result<MessageContextWindow, CoreError> {
+        if handle.generation() != self.session.generation() {
+            return Err(CoreError::Cancelled);
+        }
+        match outcome {
+            MessageContextFetchOutcome::TargetMissing => Ok(empty_context_window()),
+            MessageContextFetchOutcome::Complete { before, after } => {
+                let messages = build_context_messages(before, after, handle.account_id());
+                Ok(MessageContextWindow {
+                    messages,
+                    target_found: true,
+                    after_loaded: true,
+                    after_error_code: None,
+                })
+            }
+            MessageContextFetchOutcome::AfterError { before, error } => {
+                let messages = build_context_messages(before, Vec::new(), handle.account_id());
+                Ok(MessageContextWindow {
+                    messages,
+                    target_found: true,
+                    after_loaded: false,
+                    after_error_code: Some(context_error_code(&error)),
+                })
+            }
+            MessageContextFetchOutcome::BeforeError(error) => Err(error),
+            MessageContextFetchOutcome::AuthFailure { phase: _, error } => {
+                self.note_net_error("net.message_context", &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// task-4：显式按需“更早一页”网络回源（不是本地 messages_before，不产生 gap）。
+    /// 成功只写历史消息并下调 local_floor_seq；不改变 recv/synced/read、不改 unread；server_has_more 独立返回。
+    pub async fn load_older_messages(
+        &mut self,
+        conversation_id: &str,
+        before_seq: i64,
+        limit: u32,
+    ) -> Result<OlderHistoryOutcome, CoreError> {
+        if before_seq <= 0 {
+            return Err(CoreError::Protocol {
+                status: 400,
+                code: codes::INVALID_REQUEST.to_owned(),
+                message: "beforeSeq 必须 ≥ 1（草案 §4.5）".to_owned(),
+                retryable: false,
+                details: None,
+            });
+        }
+        validate_limit(limit)?;
+        self.ensure_running()?;
+        let client = self.api_client()?;
+        self.session.require_token()?;
+        let page = match client
+            .list_messages(conversation_id, MessageAnchor::Before(before_seq), limit)
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                if matches!(error, CoreError::AuthRequired { .. }) {
+                    self.note_net_error("net.older", &error);
+                }
+                return Err(error);
+            }
+        };
+        let mut messages = page.messages;
+        messages.sort_by_key(|message| message.seq);
+        let head_seq = messages.iter().map(|message| message.seq).min();
+        let tail_seq = messages.iter().map(|message| message.seq).max();
+        let fetched = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+        let now = db::now_ms();
+        let old_floor = self
+            .db
+            .get_conversation(conversation_id)?
+            .map_or(0, |c| c.local_floor_seq);
+        let has_local_coverage = old_floor > 0 || self.db.message_count(conversation_id)? > 0;
+        if let (Some(_head), Some(tail)) = (head_seq, tail_seq) {
+            // I-04：只有本页确实接在本地连续窗口之前（tail == local_floor_seq）才能下调 floor；
+            // 任意 beforeSeq/不邻接页不得把两层拼起来（messages_before 没有 floor filter）。
+            // 本地尚无任何已确认行（首次显示历史/旧测试）时允许作为第一次远端历史页。
+            if has_local_coverage && (old_floor <= 0 || tail != old_floor) {
+                return Err(CoreError::Protocol {
+                    status: 409,
+                    code: "history_not_contiguous".to_owned(),
+                    message: "更早一页与本地窗口不连续，拒绝下调 local_floor_seq".to_owned(),
+                    retryable: false,
+                    details: None,
+                });
+            }
+        }
+        let old_unread = self
+            .db
+            .get_conversation(conversation_id)?
+            .map_or(0, |c| c.unread_count);
+        // 本地分页/apply_incoming_message 的 floor 守卫：先把下界调到实际 head-1（只降），再写历史。
+        if let Some(head) = head_seq {
+            self.db
+                .set_local_floor_seq_lower(conversation_id, (head - 1).max(0))?;
+        }
+        let mut applied: u32 = 0;
+        for message in &messages {
+            let produced = self.apply_sync_event(SyncEvent::MessageAppended {
+                conversation_id: conversation_id.to_owned(),
+                message: message.clone(),
+                replay: true,
+            })?;
+            if produced.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::MessageAppended { .. } | Event::MessageUpdated { .. }
+                )
+            }) {
+                applied = applied.saturating_add(1);
+            }
+        }
+        // 拉历史不改未读：本调用恢复为调用前值（最终仍以 /conversations 为准）。
+        self.db
+            .set_conversation_unread(conversation_id, old_unread)?;
+        if let Some(retained) = page.retained_from_seq {
+            self.db
+                .note_server_retention(conversation_id, retained, Some(page.has_more), now)?;
+        }
+        let local_floor_seq = self
+            .db
+            .get_conversation(conversation_id)?
+            .map_or(0, |c| c.local_floor_seq);
+        Ok(OlderHistoryOutcome {
+            conversation_id: conversation_id.to_owned(),
+            fetched,
+            applied,
+            head_seq,
+            tail_seq,
+            local_floor_seq,
+            server_has_more: page.has_more,
+            retained_from_seq: page.retained_from_seq,
+        })
+    }
 
     /// 本地缺口对账（强制扫描；D-BF10）：比较本地 `cursors.recv_seq` 与会话高水位
     /// `max(conversations.last_seq, 该会话 MAX(messages.seq))`，为每个缺口投递
@@ -2370,6 +3088,32 @@ impl Core {
         let mut next_marks: HashMap<(String, i64, i64), Instant> =
             HashMap::with_capacity(gaps.len());
         for gap in gaps {
+            let state = self.db.window_state(&gap.conversation_id)?;
+            if state.as_ref().is_some_and(|state| state.is_warm_pending()) {
+                continue;
+            }
+            let window_policy_active = state
+                .as_ref()
+                .is_some_and(|state| state.is_windowed() || state.is_cleared());
+            let recv = self
+                .db
+                .cursor(&gap.conversation_id)?
+                .map_or(0, |cursor| cursor.recv_seq);
+            let gap_len = gap.until_seq.saturating_sub(recv);
+            let server_cleaned_prefix = state.as_ref().is_some_and(|state| {
+                state.server_retained_from_seq > 0
+                    && state.server_retained_from_seq.saturating_sub(1) > recv
+            });
+            // task-4 WindowPolicy：大 gap（仅已 windowed/cleared 状态）或 server 已清掉前缀（C-01）
+            // 不走小 gap Backfill；只登记 warm_pending，warm-start 成功后按 current U 一次性提交。
+            if server_cleaned_prefix || (window_policy_active && gap_len > SYNC_WINDOW_MESSAGES) {
+                self.db.mark_window_warm_pending(
+                    &gap.conversation_id,
+                    gap.until_seq,
+                    db::now_ms(),
+                )?;
+                continue;
+            }
             let key = (gap.conversation_id.clone(), gap.after_seq, gap.until_seq);
             let previous = self.reconcile_gap_emitted.get(&key).copied();
             let throttled = previous.is_some_and(|emitted_at| {
@@ -2475,9 +3219,10 @@ impl Core {
     /// 编辑自有 agent（`PATCH /agents/{id}`，协议 05 §3.3；1.0.0-rc3 联系人行尾 ⚙）。
     ///
     /// - `agent_id` 必填（`a{n}`；空值本地 400 `invalid_request`，不发网络请求）；
-    /// - `name` / `visibility` 至少给一个（`None` = 该字段不改）：名字走
+    /// - `name` / `avatar` / `visibility` 至少给一个（`None` = 该字段不改）：名字走
     ///   [`agents::validate_agent_name`]，可见性走 [`agents::validate_agent_visibility`]
-    ///   （R1 只允许 `private`：把旧数据收紧为唯一可用可见性）；
+    ///   （R1 只允许 `private`：把旧数据收紧为唯一可用可见性）；avatar 原样上送（`Some("")`
+    ///   清空），不本地 trim/限制长度，服务端按字节上限与 invalid_avatar 权威校验；
     /// - 返回更新后的 [`AgentSummary`]（`conversation_id` 仍从本地结构关联）；
     /// - 服务端业务错误原样透传（`forbidden_owner` / `agent_not_found` / `invalid_agent_name`…,
     ///   05 §3.3/§10）；401 走统一 `AuthRequired`（清 token + 事件）。
@@ -2487,6 +3232,7 @@ impl Core {
         &mut self,
         agent_id: &str,
         name: Option<&str>,
+        avatar: Option<&str>,
         visibility: Option<&str>,
     ) -> Result<AgentSummary, CoreError> {
         self.ensure_running()?;
@@ -2494,9 +3240,9 @@ impl Core {
         if agent_id.is_empty() {
             return Err(invalid_request("agentId 不能为空（协议 05 §3.3）"));
         }
-        if name.is_none() && visibility.is_none() {
+        if name.is_none() && avatar.is_none() && visibility.is_none() {
             return Err(invalid_request(
-                "至少提供一个要修改的字段（name / visibility，协议 05 §3.3）",
+                "至少提供一个要修改的字段（name / avatar / visibility，协议 05 §3.3）",
             ));
         }
         let name = name.map(agents::validate_agent_name).transpose()?;
@@ -2506,7 +3252,7 @@ impl Core {
         let client = self.api_client()?;
         let request = UpdateAgentRequest {
             name,
-            avatar: None,
+            avatar: avatar.map(str::to_owned),
             visibility,
         };
         let agent = match client.update_agent(agent_id, &request).await {
@@ -2523,7 +3269,7 @@ impl Core {
             agent_id = %agent.agent_id,
             name = %agent.name,
             visibility = %agent.visibility,
-            "agent 已更新（改名/可见性，协议 05 §3.3）"
+            "agent 已更新（名称/头像/可见性，协议 05 §3.3）"
         );
         Ok(AgentSummary::from_dto(&agent, conversation_id))
     }
@@ -2584,6 +3330,141 @@ impl Core {
             "dm_agent 会话已就绪（联系人页打开会话）"
         );
         Ok(response.conversation.conversation_id)
+    }
+
+    // -----------------------------------------------------------------
+    // 群聊一期管理（group-chat-contract v1 §4；权限/校验在 server，core 只写 server 返回的单一 DTO）
+    // -----------------------------------------------------------------
+
+    /// 把服务端返回的 group Conversation 写回本地（members/settings/title 单一真源），并发既有事件。
+    fn apply_group_conversation(
+        &mut self,
+        group: &crate::protocol::types::Conversation,
+    ) -> Result<db::Conversation, CoreError> {
+        self.apply_server_conversation(&upsert_from_conversation(group))?;
+        self.emit_conversations_changed()?;
+        self.db
+            .get_conversation(&group.conversation_id)?
+            .ok_or_else(|| {
+                CoreError::Storage(format!(
+                    "群聊响应已写入但本地会话缺失：{}",
+                    group.conversation_id
+                ))
+            })
+    }
+
+    /// 建群（POST /groups）；请求者 account 自动为唯一 owner；成功写回返回 group + ConversationsChanged。
+    pub async fn create_group(
+        &mut self,
+        name: &str,
+        agent_ids: &[String],
+        settings: Option<GroupSettingsPatch>,
+    ) -> Result<db::Conversation, CoreError> {
+        self.ensure_running()?;
+        let request = CreateGroupRequest {
+            name: name.to_owned(),
+            agent_ids: agent_ids.to_vec(),
+            settings,
+        };
+        let result = match self.api_client() {
+            Ok(client) => client.create_group(&request).await,
+            Err(error) => Err(error),
+        };
+        let group = self.finish_net("net.group.create", result)?;
+        self.apply_group_conversation(&group)
+    }
+
+    /// 改群名（PATCH /groups/{gid}）；owner 判定在 server；成功用返回 group 覆盖本地 title。
+    pub async fn rename_group(
+        &mut self,
+        group_id: &str,
+        name: &str,
+    ) -> Result<db::Conversation, CoreError> {
+        self.ensure_running()?;
+        let request = RenameGroupRequest {
+            name: name.to_owned(),
+        };
+        let result = match self.api_client() {
+            Ok(client) => client.rename_group(group_id, &request).await,
+            Err(error) => Err(error),
+        };
+        let group = self.finish_net("net.group.rename", result)?;
+        self.apply_group_conversation(&group)
+    }
+
+    /// 改群设置两项开关（PATCH /groups/{gid}/settings）；响应只有 settings，写本地 settings_json。
+    pub async fn update_group_settings(
+        &mut self,
+        group_id: &str,
+        patch: GroupSettingsPatch,
+    ) -> Result<GroupSettings, CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => client.update_group_settings(group_id, &patch).await,
+            Err(error) => Err(error),
+        };
+        let settings = self.finish_net("net.group.settings", result)?;
+        let value = serde_json::to_value(&settings).map_err(|error| CoreError::Internal {
+            incident_id: format!("group-settings-serialize:{error}"),
+        })?;
+        self.db.set_conversation_settings(group_id, &value)?;
+        self.emit_conversations_changed()?;
+        Ok(settings)
+    }
+
+    /// 加自己的 agent（POST /groups/{gid}/members）；开关/上限/归属均由 server 判定。
+    pub async fn add_group_agent(
+        &mut self,
+        group_id: &str,
+        agent_id: &str,
+    ) -> Result<db::Conversation, CoreError> {
+        self.ensure_running()?;
+        let request = AddGroupMemberRequest {
+            agent_id: agent_id.to_owned(),
+        };
+        let result = match self.api_client() {
+            Ok(client) => client.add_group_agent(group_id, &request).await,
+            Err(error) => Err(error),
+        };
+        let group = self.finish_net("net.group.member.add", result)?;
+        self.apply_group_conversation(&group)
+    }
+
+    /// 移除群成员（DELETE /groups/{gid}/members/{memberKind}/{memberId}；一期仅 agent）。
+    pub async fn remove_group_member(
+        &mut self,
+        group_id: &str,
+        member_kind: &str,
+        member_id: &str,
+    ) -> Result<db::Conversation, CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => {
+                client
+                    .remove_group_member(group_id, member_kind, member_id)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let group = self.finish_net("net.group.member.remove", result)?;
+        self.apply_group_conversation(&group)
+    }
+
+    /// 解散群（POST /groups/{gid}/dissolve；owner）：成功隐藏本地群并清除 pending/remote，列表移除。
+    pub async fn dissolve_group(&mut self, group_id: &str) -> Result<(), CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => client.dissolve_group(group_id).await,
+            Err(error) => Err(error),
+        };
+        self.finish_net("net.group.dissolve", result)?;
+        let now = db::now_ms();
+        if self.db.get_conversation(group_id)?.is_some() {
+            self.db.set_conversation_hidden(group_id, Some(now))?;
+            self.db.mark_window_cleared(group_id, now)?;
+        }
+        self.emit_conversations_changed()?;
+        Ok(())
     }
 
     /// 上报已读（草案 §4.6：`POST /conversations/{id}/read`，`seq` 只进不退）。
@@ -2693,6 +3574,155 @@ impl Core {
     }
 
     /// 准备一次**锁外**附件下载（M4 §2.2 异步下载基础设施；短锁调用）：校验 `file_id`
+    /// 当前缓存的上传限制；未 refresh 时返回协议默认（from_server=false），不联网。
+    #[must_use]
+    pub fn attachment_limits(&self) -> AttachmentLimitsSnapshot {
+        self.attachment_limits
+            .as_ref()
+            .map_or_else(AttachmentLimitsSnapshot::default, |limits| {
+                AttachmentLimitsSnapshot::from_info(limits)
+            })
+    }
+
+    /// 刷新 /info.limits 缓存（GET /info，公开端点）；成功 from_server=true。
+    pub async fn refresh_attachment_limits(
+        &mut self,
+    ) -> Result<AttachmentLimitsSnapshot, CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => client.get_info().await.map(|info| info.limits),
+            Err(error) => Err(error),
+        };
+        let limits = self.finish_net("net.attachment.limits", result)?;
+        self.attachment_limits = Some(limits);
+        Ok(self.attachment_limits())
+    }
+
+    /// 缓存的上传统计（无缓存时为 0；不联网）。上传成功/GET usage 会更新。
+    #[must_use]
+    pub fn attachment_usage(&self) -> AttachmentUsage {
+        self.attachment_usage.clone().unwrap_or_default()
+    }
+
+    /// GET /attachments/usage，并更新 core 缓存（服务端权威）。
+    pub async fn get_attachment_usage(&mut self) -> Result<AttachmentUsage, CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => client.get_attachment_usage().await,
+            Err(error) => Err(error),
+        };
+        let usage = self.finish_net("net.attachment.usage", result)?;
+        self.attachment_usage = Some(usage.clone());
+        Ok(usage)
+    }
+
+    /// 与 get_attachment_usage 同义（FFI refresh_attachment_usage 使用）。
+    pub async fn refresh_attachment_usage(&mut self) -> Result<AttachmentUsage, CoreError> {
+        self.get_attachment_usage().await
+    }
+
+    /// 上传 200 / usage 响应回写缓存（调用方负责 generation 校验）。
+    /// GET /attachments/cleanup-preview（无本地 preview cache；server 权威）。
+    ///
+    /// 成功将响应 usage 回写 attachment usage cache（与 upload / GET usage 同口径）；
+    /// 不计算日期、不按本地数据推断资格。旧调用方/缓存语义不变。
+    pub async fn attachment_cleanup_preview(
+        &mut self,
+    ) -> Result<AttachmentCleanupPreview, CoreError> {
+        self.ensure_running()?;
+        let result = match self.api_client() {
+            Ok(client) => client.attachment_cleanup_preview().await,
+            Err(error) => Err(error),
+        };
+        let preview = self.finish_net("net.attachment.cleanup.preview", result)?;
+        self.note_attachment_usage(preview.usage.clone());
+        Ok(preview)
+    }
+
+    /// POST /attachments/cleanup：scope 严格 token（older_than_7d / within_7d / all）。
+    ///
+    /// 本地先校验 scope（非法 → 400 invalid_request，零网络）；成功后以响应 usage 回写
+    /// attachment usage cache。重复清理由 server 幂等返回 removed=0；不写任何本地消息状态。
+    pub async fn cleanup_attachments(
+        &mut self,
+        scope: &str,
+    ) -> Result<AttachmentCleanupResult, CoreError> {
+        self.ensure_running()?;
+        validate_attachment_cleanup_scope(scope)?;
+        let result = match self.api_client() {
+            Ok(client) => client.cleanup_attachments(scope).await,
+            Err(error) => Err(error),
+        };
+        let cleanup = self.finish_net("net.attachment.cleanup", result)?;
+        self.note_attachment_usage(cleanup.usage.clone());
+        Ok(cleanup)
+    }
+
+    pub fn note_attachment_usage(&mut self, usage: AttachmentUsage) {
+        self.attachment_usage = Some(usage);
+    }
+
+    /// 删除 pending 附件（DELETE /attachments/{id}）；attached → 409 attachment_in_use。
+    pub async fn delete_attachment(&mut self, file_id: &str) -> Result<(), CoreError> {
+        self.ensure_running()?;
+        validate_attachment_file_id(file_id)?;
+        let result = match self.api_client() {
+            Ok(client) => client.delete_attachment(file_id).await,
+            Err(error) => Err(error),
+        };
+        self.finish_net("net.attachment.delete", result)
+    }
+
+    /// 锁外流式上传句柄（短锁校验运行/网络/token + 克隆 ApiClient + 捕获认证代次）。
+    pub fn attachment_upload_handle(&self) -> Result<AttachmentUploadHandle, CoreError> {
+        self.ensure_running()?;
+        let client = self.api_client()?;
+        self.session.require_token()?;
+        Ok(AttachmentUploadHandle {
+            client,
+            generation: self.session.generation(),
+        })
+    }
+
+    /// Core 级流式上传便利入口（单线程调用；FFI 走 attachment_upload_handle 锁外网络）。
+    /// 成功更新 usage 缓存；失败按既有 attachment generation 出口（401 清 token/AuthRequired）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_attachment_file(
+        &mut self,
+        file_name: &str,
+        source_path: &std::path::Path,
+        upload_id: Option<&str>,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancelToken,
+    ) -> Result<UploadAttachmentResponse, CoreError> {
+        let handle = self.attachment_upload_handle()?;
+        let generation = handle.generation();
+        let result = handle
+            .upload_file(file_name, source_path, upload_id, progress, cancel)
+            .await;
+        match result {
+            Ok(response) => {
+                if self.attachment_generation_is_current(generation) {
+                    self.note_attachment_usage(response.usage.clone());
+                    Ok(response)
+                } else {
+                    Err(CoreError::Cancelled)
+                }
+            }
+            Err(error) => {
+                if self.finish_attachment_download_error(
+                    generation,
+                    "net.attachment.upload",
+                    &error,
+                ) {
+                    Err(error)
+                } else {
+                    Err(CoreError::Cancelled)
+                }
+            }
+        }
+    }
+
     /// （32 位小写 hex，非法 → 协议 400 `invalid_request`）、运行中（`NotReady`）、网络已配置
     /// （`NotReady`）、已登录（`AuthRequired{LoginRequired}`），克隆 `ApiClient` 并捕获当前
     /// `AuthSession::generation()`。**不联网、不写盘**。
@@ -2807,6 +3837,9 @@ impl Core {
 
     /// 本地会话列表（只读；`Query::Conversations` 的宿主便捷入口）。
     ///
+    /// 顺序即 core 唯一排序（hidden → pinned_at DESC → last_message_at DESC → id ASC），
+    /// host 直接消费、不得重排普通行（PodSystem 仅由 host 按设计单行插入）。
+    ///
     /// 与 [`Core::query`] 的差异：本方法**直接返回**结果、不投递 `Event::QueryResult`，
     /// 供宿主主循环每帧重建视图（P2-B 桌面接线）；P2-C actor 化后统一走 Query/Event。
     pub fn conversations(
@@ -2836,6 +3869,52 @@ impl Core {
     pub fn unhide_conversation(&mut self, conversation_id: &str) -> Result<(), CoreError> {
         self.ensure_running()?;
         self.db.set_conversation_hidden(conversation_id, None)?;
+        self.emit_conversations_changed()?;
+        Ok(())
+    }
+
+    /// 置顶/取消置顶（仅本地；PodSystem/不存在 → NotFound；成功含幂等 no-op 发 pref→changed）。
+    pub fn set_conversation_pinned(
+        &mut self,
+        conversation_id: &str,
+        pinned: bool,
+        at_ms: i64,
+    ) -> Result<(), CoreError> {
+        self.ensure_running()?;
+        self.db
+            .set_conversation_pinned(conversation_id, pinned, at_ms)?;
+        let conversation = self.db.get_conversation(conversation_id)?.ok_or_else(|| {
+            crate::db::DbError::NotFound {
+                entity: "conversations",
+            }
+        })?;
+        self.emit(Event::ConversationPreferenceChanged {
+            conversation_id: conversation.conversation_id.clone(),
+            pinned_at: conversation.pinned_at,
+            muted: conversation.muted,
+        });
+        self.emit_conversations_changed()?;
+        Ok(())
+    }
+
+    /// 免打扰（仅本地；PodSystem/不存在 → NotFound；成功含幂等 no-op 发 pref→changed）。
+    pub fn set_conversation_muted(
+        &mut self,
+        conversation_id: &str,
+        muted: bool,
+    ) -> Result<(), CoreError> {
+        self.ensure_running()?;
+        self.db.set_conversation_muted(conversation_id, muted)?;
+        let conversation = self.db.get_conversation(conversation_id)?.ok_or_else(|| {
+            crate::db::DbError::NotFound {
+                entity: "conversations",
+            }
+        })?;
+        self.emit(Event::ConversationPreferenceChanged {
+            conversation_id: conversation.conversation_id.clone(),
+            pinned_at: conversation.pinned_at,
+            muted: conversation.muted,
+        });
         self.emit_conversations_changed()?;
         Ok(())
     }
@@ -3173,6 +4252,7 @@ impl Core {
         token: String,
     ) -> Result<(), CoreError> {
         self.persist_identity_meta(session, key)?;
+        self.store_account_profile(&session.account)?;
         self.accept_token(session, key, token)?;
         self.emit_session_state(true);
         Ok(())
@@ -3326,6 +4406,8 @@ impl Core {
         match error {
             CoreError::AuthRequired { reason } => {
                 self.session.clear();
+                self.attachment_limits = None;
+                self.attachment_usage = None;
                 self.remove_persisted_token_best_effort();
                 self.stop_sync();
                 self.auth_invalidated = true;
@@ -3443,7 +4525,8 @@ impl Core {
             cursors.seed_conversation(
                 &conversation.conversation_id,
                 ConversationCursors {
-                    synced_seq: row.recv_seq,
+                    // task-4：synced_seq 已持久化；兼容旧行仍以 recv 兜底。
+                    synced_seq: row.synced_seq.max(row.recv_seq),
                     recv_seq: row.recv_seq,
                     read_seq: row.read_seq,
                     reported_seq: row.reported_seq,
@@ -3574,6 +4657,17 @@ fn invalid_request(message: impl Into<String>) -> CoreError {
     }
 }
 
+/// attachment-cleanup-contract §3：scope token 必须严格三选一（不去空格/不改大小写）。
+fn validate_attachment_cleanup_scope(scope: &str) -> Result<(), CoreError> {
+    if ATTACHMENT_CLEANUP_SCOPES.contains(&scope) {
+        Ok(())
+    } else {
+        Err(invalid_request(
+            "scope 必须是 older_than_7d / within_7d / all（严格匹配）",
+        ))
+    }
+}
+
 /// 附件 `fileId` 校验（与 [`Core::download_attachment`] 既有口径一致：32 位小写 hex）。
 ///
 /// 非法 → 协议 400 `invalid_request`；`Core::download_attachment`、
@@ -3680,6 +4774,45 @@ fn validate_limit(limit: u32) -> Result<(), CoreError> {
 }
 
 /// 本地发送校验错误 → 协议 400 形态（保留草案 §1.5 机读码；不生成中文用户文案）。
+/// 附件引用本地预校验（attachment-send-contract §3.3/§5.2）：只允许 chat、32hex file id、
+/// 不重复；总数由 validate_outgoing 统一（>10 → invalid_attachments）。
+fn validate_chat_attachment_refs(attachments: &[MessageAttachment]) -> Result<(), CoreError> {
+    let mut seen = std::collections::HashSet::new();
+    for attachment in attachments {
+        if attachment.kind != AttachmentKind::Chat {
+            return Err(invalid_attachments(
+                "本批只支持 kind=chat 的附件引用（attachment-send-contract §3.3）",
+            ));
+        }
+        if attachment.duration_ms.is_some() {
+            return Err(invalid_attachments(
+                "本批聊天附件引用不带 durationMs（attachment-send-contract §3.3）",
+            ));
+        }
+        if !crate::files::is_valid_file_id(&attachment.id) {
+            return Err(invalid_attachments(
+                "附件 id 非法（应为 32 位小写 hex，attachment-send-contract §3.3）",
+            ));
+        }
+        if !seen.insert(attachment.id.as_str()) {
+            return Err(invalid_attachments(
+                "同一消息的附件 id 不能重复（attachment-send-contract §5.5）",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn invalid_attachments(message: impl Into<String>) -> CoreError {
+    CoreError::Protocol {
+        status: 400,
+        code: codes::INVALID_ATTACHMENTS.to_owned(),
+        message: message.into(),
+        retryable: false,
+        details: None,
+    }
+}
+
 fn map_message_error(error: messages::MessageError) -> CoreError {
     let code = match &error {
         messages::MessageError::InvalidClientMsgId(_) => codes::INVALID_CLIENT_MSG_ID,
@@ -3733,7 +4866,64 @@ fn same_server_origin(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
+impl Core {
+    /// H4 test-only: no production pin setter exists (sorting-only). Seeds pinned_at for order tests.
+    #[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+    pub(crate) fn test_set_conversation_pinned(
+        &mut self,
+        conversation_id: &str,
+        pinned_at: Option<i64>,
+    ) -> Result<(), CoreError> {
+        self.db.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE conversations SET pinned_at = ?2 WHERE conversation_id = ?1",
+                rusqlite::params![conversation_id, pinned_at],
+            )?;
+            if changed == 0 {
+                return Err(crate::db::DbError::NotFound {
+                    entity: "conversations",
+                });
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// 测试辅助：删除一条已确认消息行（模拟本地 clear/裁剪引用目标）。
+    pub(crate) fn test_delete_message_by_message_id(&mut self, message_id: &str) {
+        self.db
+            .write(|conn| {
+                conn.execute(
+                    "DELETE FROM messages WHERE message_id = ?1",
+                    rusqlite::params![message_id],
+                )?;
+                Ok(())
+            })
+            .expect("test delete message");
+    }
+
+    /// 测试辅助：把一条待发送行的 reply_to_seq 置 NULL（模拟 v4 legacy 行）。
+    pub(crate) fn test_clear_reply_seq(&mut self, client_msg_id: &str) {
+        self.db
+            .write(|conn| {
+                conn.execute(
+                    "UPDATE messages SET reply_to_seq = NULL WHERE client_msg_id = ?1",
+                    rusqlite::params![client_msg_id],
+                )?;
+                Ok(())
+            })
+            .expect("test clear reply seq");
+    }
+}
+
+#[cfg(test)]
 mod backfill_tests;
+
+#[cfg(test)]
+mod group_tests;
+
+#[cfg(test)]
+mod attachment_send_tests;
 
 #[cfg(test)]
 mod reconcile_tests;
@@ -4991,6 +6181,55 @@ mod tests {
         assert_eq!(
             crate::sync::MessageClassifier::classify(&restarted.index, &same_seq_other_id),
             crate::sync::MessageDisposition::Duplicate
+        );
+        restarted.stop().expect("停止");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+    #[test]
+    fn account_profile_persists_in_meta_and_rehydrates_on_restart() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |delta| delta.as_nanos());
+        let data_dir =
+            std::env::temp_dir().join(format!("pod-core-profile-{}-{nanos}", std::process::id()));
+        let config = CoreConfig::new(ServerProfile::new("https://pod.example.com"), &data_dir);
+        let profile = AccountProfile {
+            account_id: "acc0000000001".to_owned(),
+            nickname: "头像用户".to_owned(),
+            avatar: "data:image/png;base64,AAAA".to_owned(),
+            created_at: 1_766_580_000_000,
+        };
+        {
+            let mut core = Core::start(config.clone(), identity()).expect("启动磁盘内核");
+            assert_eq!(core.account_profile(), None);
+            core.store_account_profile(&profile)
+                .expect("保存 AccountProfile");
+            assert_eq!(core.account_profile(), Some(&profile));
+            let raw: serde_json::Value = serde_json::from_str(
+                &core
+                    .db
+                    .meta_get(META_ACCOUNT_PROFILE)
+                    .expect("读取 profile meta")
+                    .expect("meta 存在"),
+            )
+            .expect("profile JSON");
+            assert_eq!(raw["accountId"], "acc0000000001");
+            assert_eq!(raw["nickname"], "头像用户");
+            assert_eq!(raw["avatar"], "data:image/png;base64,AAAA");
+            assert_eq!(raw["createdAt"], 1_766_580_000_000_i64);
+            core.stop().expect("停止");
+        }
+        let mut restarted = Core::start(config, identity()).expect("重启");
+        assert_eq!(
+            restarted.account_profile(),
+            Some(&profile),
+            "重启从 meta 恢复 AccountProfile"
+        );
+        restarted.wipe().expect("wipe");
+        assert_eq!(
+            restarted.account_profile(),
+            None,
+            "wipe 清空内存 AccountProfile"
         );
         restarted.stop().expect("停止");
         let _ = std::fs::remove_dir_all(&data_dir);

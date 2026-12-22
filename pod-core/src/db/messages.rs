@@ -29,7 +29,7 @@ use super::settings;
 
 const MESSAGE_COLUMNS: &str = "id, conversation_id, message_id, client_msg_id, seq, at_ms, \
      sender_kind, sender_id, sender_name, text, attachments_json, mentions_json, reply_to_id, \
-     state, is_mine, created_at";
+     reply_to_seq, state, is_mine, created_at";
 
 struct RawMessage {
     id: i64,
@@ -45,6 +45,7 @@ struct RawMessage {
     attachments_json: String,
     mentions_json: String,
     reply_to_id: Option<String>,
+    reply_to_seq: Option<i64>,
     state: String,
     is_mine: i64,
     created_at: i64,
@@ -65,9 +66,10 @@ fn raw_from_row(row: &Row<'_>) -> rusqlite::Result<RawMessage> {
         attachments_json: row.get(10)?,
         mentions_json: row.get(11)?,
         reply_to_id: row.get(12)?,
-        state: row.get(13)?,
-        is_mine: row.get(14)?,
-        created_at: row.get(15)?,
+        reply_to_seq: row.get(13)?,
+        state: row.get(14)?,
+        is_mine: row.get(15)?,
+        created_at: row.get(16)?,
     })
 }
 
@@ -84,6 +86,7 @@ fn from_raw(raw: RawMessage) -> Result<MessageRow, DbError> {
         attachments: decode_json(&raw.attachments_json, "messages.attachments_json")?,
         mentions: decode_json(&raw.mentions_json, "messages.mentions_json")?,
         reply_to_id: raw.reply_to_id,
+        reply_to_seq: raw.reply_to_seq,
         state: message_state_from_db(&raw.state)?,
         is_mine: int_to_bool(raw.is_mine),
         created_at: raw.created_at,
@@ -189,12 +192,14 @@ fn update_mutable(
     let mentions_json = encode_json(&input.mentions, "messages.mentions_json")?;
     conn.execute(
         "UPDATE messages SET text = ?2, attachments_json = ?3, mentions_json = ?4, \
-             sender_name = ?5 WHERE id = ?1",
+             reply_to_id = ?5, reply_to_seq = ?6, sender_name = ?7 WHERE id = ?1",
         params![
             row_id,
             input.text,
             attachments_json,
             mentions_json,
+            input.reply_to_id,
+            input.reply_to_seq,
             input.sender.name,
         ],
     )?;
@@ -203,6 +208,25 @@ fn update_mutable(
 }
 
 /// 乐观行结算的公共实现：写 `message_id/seq/at`、置 `synced`、维护摘要/outbox/未读。
+/// 发送成功响应中的服务端附件快照覆盖本地乐观行（attachment-send-contract §3.1/§5.2）。
+///
+/// 只更新 attachments_json + files 关联；不动文本/状态/游标。用于 upload 200 快照与
+/// send 响应（服务端回填）有差异时以服务端响应为准。
+pub(crate) fn update_attachments(
+    conn: &Connection,
+    row_id: i64,
+    conversation_id: &str,
+    attachments: &[crate::protocol::types::MessageAttachment],
+) -> Result<MessageRow, DbError> {
+    let attachments_json = encode_json(attachments, "messages.attachments_json")?;
+    conn.execute(
+        "UPDATE messages SET attachments_json = ?2 WHERE id = ?1",
+        params![row_id, attachments_json],
+    )?;
+    files::replace_attachments(conn, row_id, conversation_id, attachments)?;
+    get(conn, row_id)?.ok_or(DbError::NotFound { entity: "messages" })
+}
+
 ///
 /// 返回 `(结算后的行, 未读增量)`。
 fn settle_row(
@@ -211,6 +235,7 @@ fn settle_row(
     message_id: &str,
     seq: i64,
     at_ms: i64,
+    reply_to: Option<(&str, i64)>,
     now_ms: i64,
 ) -> Result<(MessageRow, i64), DbError> {
     let conversation_id = existing.conversation_id.as_str();
@@ -220,9 +245,16 @@ fn settle_row(
     // 重试/崩溃恢复后的旧 seq 结算不能覆盖期间到达的更新消息预览。
     let is_tail = seq >= old_last_seq;
     conn.execute(
-        "UPDATE messages SET message_id = ?2, seq = ?3, at_ms = ?4, state = 'synced' \
-         WHERE id = ?1",
-        params![existing.id, message_id, seq, at_ms],
+        "UPDATE messages SET message_id = ?2, seq = ?3, at_ms = ?4, reply_to_id = ?5, \
+             reply_to_seq = ?6, state = 'synced' WHERE id = ?1",
+        params![
+            existing.id,
+            message_id,
+            seq,
+            at_ms,
+            reply_to.map(|(message_id, _)| message_id),
+            reply_to.map(|(_, seq)| seq),
+        ],
     )?;
     if is_tail {
         conversations::bump_last_message(conn, conversation_id, seq, at_ms, &existing.text)?;
@@ -329,6 +361,7 @@ pub(crate) fn insert(conn: &Connection, input: &MessageInsert) -> Result<InsertO
             &input.message_id,
             input.seq,
             input.at_ms,
+            input.reply_to_id.as_deref().zip(input.reply_to_seq),
             input.created_at,
         )?;
         return Ok(InsertOutcome {
@@ -358,9 +391,9 @@ pub(crate) fn insert(conn: &Connection, input: &MessageInsert) -> Result<InsertO
     conn.execute(
         "INSERT INTO messages \
              (conversation_id, message_id, client_msg_id, seq, at_ms, sender_kind, sender_id, \
-              sender_name, text, attachments_json, mentions_json, reply_to_id, state, is_mine, \
-              created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'synced', ?13, ?14)",
+              sender_name, text, attachments_json, mentions_json, reply_to_id, reply_to_seq, \
+              state, is_mine, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'synced', ?14, ?15)",
         params![
             input.conversation_id,
             input.message_id,
@@ -374,6 +407,7 @@ pub(crate) fn insert(conn: &Connection, input: &MessageInsert) -> Result<InsertO
             attachments_json,
             mentions_json,
             input.reply_to_id,
+            input.reply_to_seq,
             bool_to_int(input.is_mine),
             input.created_at,
         ],
@@ -443,9 +477,9 @@ pub(crate) fn insert_optimistic(
     conn.execute(
         "INSERT INTO messages \
              (conversation_id, message_id, client_msg_id, seq, at_ms, sender_kind, sender_id, \
-              sender_name, text, attachments_json, mentions_json, reply_to_id, state, is_mine, \
-              created_at) \
-         VALUES (?1, NULL, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 1, ?3)",
+              sender_name, text, attachments_json, mentions_json, reply_to_id, reply_to_seq, \
+              state, is_mine, created_at) \
+         VALUES (?1, NULL, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 1, ?3)",
         params![
             input.conversation_id,
             input.client_msg_id,
@@ -457,6 +491,7 @@ pub(crate) fn insert_optimistic(
             attachments_json,
             mentions_json,
             input.reply_to_id,
+            input.reply_to_seq,
         ],
     )?;
     let row_id = conn.last_insert_rowid();
@@ -525,6 +560,10 @@ pub(crate) fn settle(
         &settlement.message_id,
         settlement.seq,
         settlement.at_ms,
+        settlement
+            .reply_to
+            .as_ref()
+            .map(|reply| (reply.message_id.as_str(), reply.seq)),
         now_ms,
     )?;
     Ok(row)

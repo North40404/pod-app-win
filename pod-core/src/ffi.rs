@@ -43,7 +43,7 @@
 //!   `cdylib_name = "pod_core"`、`android = true`、`omit_checksums = false`）；
 //! - 绑定生成器在 `project-dev/pod-app-android/rust/`（只调 uniffi CLI，版本与 `uniffi`
 //!   严格一致）；兼容性由 UniFFI contract version + 每函数 checksum 保证；
-//!   [`FFI_INTERFACE_VERSION`]（M1=1，M2=2，Backfill=3，Tail=4，M4=5，Cleanup=6，DevName=7，HideClear=8，AttachmentProgress=9）
+//!   [`FFI_INTERFACE_VERSION`]（M1=1，M2=2，Backfill=3，Tail=4，M4=5，Cleanup=6，DevName=7，HideClear=8，AttachmentProgress=9，Profile=10，AgentAvatar=11，SyncWindow=12，GroupChat=13，AttachmentUpload=14，AttachmentCleanup=15，AttachmentDownloadScheduler=16，SyncScheduler=17，NotificationRules=18）
 //!   只用于日志/诊断。
 //!   M4（5）新增 `deleteAgent` / `purgeDevice` 导出与 `FfiEvent::DeviceRequest`；
 //!   Cleanup（6）删除 `FfiEvent::DeviceRequest` 的冗余 `code` 字段。
@@ -55,25 +55,58 @@
 //!   AttachmentProgress（9）新增可取消附件下载对象 `FfiAttachmentDownload`（`progress` /
 //!   `cancel` / `waitResult`）与 `FfiAttachmentProgress`，由
 //!   `startAttachmentDownloadToPath` 启动；旧 `downloadAttachmentToPath` 不变。
+//!   Profile（10）新增 `updateProfile(nickname, avatar) -> FfiAccountInfo`
+//!   （`PATCH /auth/me` 更新本人昵称/头像，至少一项）。
+//!   AgentAvatar（11）`updateAgent` 新增 `avatar: String?` 参数（None = 不改，Some("") = 清空）。
+//!   SyncWindow（12）新增 `pendingWarmStarts()` / `warmStartConversation()` / `loadOlderMessages()`
+//!   与 FfiPendingWarm / FfiWarmStartOutcome / FfiOlderHistoryOutcome（同步窗口/warm-start）。
+//!   GroupChat（13）新增 createGroup/renameGroup/updateGroupSettings/addGroupAgent/
+//!   removeGroupMember/dissolveGroup 与 FfiGroupSettings / FfiGroupSettingsPatch；
+//!   FfiConversationSummary.settings（仅 group）、FfiConversationMember.joinedAt。
+//!   AttachmentCleanup（15）新增 attachmentCleanupPreview() / cleanupAttachments(scope) 与
+//!   FfiAttachmentCleanupBucket/Preview/Result；usage 复用 FfiAttachmentUsage；旧 API 不变。
+//!   DownloadScheduler（16）新增 `FfiDownloadClass` / `FfiDownloadOrigin` 与
+//!   `FfiCore.start_attachment_download_with_class(...)`；`FfiAttachmentDownload` 增
+//!   `ack_processed()`（B2 permit 生命周期）/`transfer_id()`/`subscription_id()`；
+//!   旧 `startAttachmentDownloadToPath`/`downloadAttachmentToPath` 走共享 DownloadManager
+//!   （ChatAttach+Explicit 兼容 wrapper）；同 key single-flight/多订阅/auto deferred。
+//!   NotificationRules（18）新增 FfiCore.notification_dispatch(input, host, now_ms) 与
+//!   FfiNotificationInput / Conversation / Host / Content / Action；共享 NotificationGate（纯规则内存状态机）。
 
 pub mod convert;
 pub mod dto;
 pub mod error;
 pub mod export;
+pub mod notification;
 pub mod store;
+pub mod sync_scheduler;
+pub mod upload;
 
 pub use dto::{
-    FfiAbiInfo, FfiAccountInfo, FfiAgentSummary, FfiAttachmentInfo, FfiAttachmentProgress,
-    FfiAuthSession, FfiBackfillResult, FfiConversationMember, FfiConversationSummary,
-    FfiCoreConfig, FfiDeviceInfo, FfiEvent, FfiLoginResult, FfiMemberRef, FfiMessage,
-    FfiMessagePage, FfiMessageSender, FfiMoment, FfiMomentAuthor, FfiMomentPage,
-    FfiNewDeviceEnrollment, FfiPendingRequest, FfiSessionState, FfiStoredIdentity, FfiSyncPhase,
+    FfiAbiInfo, FfiAccountInfo, FfiAgentSummary, FfiAttachmentCleanupBucket,
+    FfiAttachmentCleanupPreview, FfiAttachmentCleanupResult, FfiAttachmentInfo,
+    FfiAttachmentLimits, FfiAttachmentProgress, FfiAttachmentUploadError,
+    FfiAttachmentUploadRequest, FfiAttachmentUploadView, FfiAttachmentUsage, FfiAuthSession,
+    FfiBackfillResult, FfiConversationMember, FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo,
+    FfiDownloadClass, FfiDownloadOrigin, FfiEvent, FfiGroupSettings, FfiGroupSettingsPatch,
+    FfiLoginResult, FfiMemberRef, FfiMessage, FfiMessagePage, FfiMessageSender, FfiMoment,
+    FfiMomentAuthor, FfiMomentPage, FfiNewDeviceEnrollment, FfiOlderHistoryOutcome,
+    FfiPendingRequest, FfiPendingWarm, FfiSessionState, FfiStoredIdentity, FfiSyncPhase,
+    FfiWarmStartOutcome,
 };
 pub use error::{FfiError, FfiLocalErrorKind};
 pub use export::{
     FFI_INTERFACE_VERSION, FfiAttachmentDownload, FfiCore, MAX_POLL_EVENTS, ffi_abi_info,
 };
+pub use notification::{
+    FfiNotificationAction, FfiNotificationContent, FfiNotificationConversation,
+    FfiNotificationHost, FfiNotificationInput,
+};
 pub use store::{FfiKeyStore, FfiKeyStoreError, FfiSecretNamespace, FfiSecretStore};
+pub use sync_scheduler::{
+    FfiBackfillDeferReason, FfiBackfillFailReason, FfiSyncAction, FfiSyncEffect, FfiSyncFailure,
+    FfiSyncFailureKind, FfiSyncJobKind, FfiSyncPoll, FfiSyncTrigger,
+};
 
 #[cfg(test)]
 mod tests;

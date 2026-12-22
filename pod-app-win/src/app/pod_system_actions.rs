@@ -10,8 +10,7 @@
 
 use super::*;
 use crate::pod_system::{
-    self, DeviceRequestEffect, DeviceRequestEventFields, DeviceRequestPopup, POD_SYSTEM_ROUTE_ID,
-    POD_SYSTEM_TITLE, POD_SYSTEM_VIEW_ID,
+    self, DeviceRequestEffect, DeviceRequestEventFields, DeviceRequestPopup, POD_SYSTEM_VIEW_ID,
 };
 
 impl PodApp {
@@ -28,6 +27,7 @@ impl PodApp {
         }
         let event_label = fields.event.as_str().to_owned();
         let request_id = fields.request_id.clone();
+        let server_time_ms = fields.server_time;
         let now_ms = wall_now_ms();
         let effect: DeviceRequestEffect = self.pod_system.apply_event(fields, now_ms);
         if effect.fresh_pending {
@@ -42,7 +42,7 @@ impl PodApp {
             // 设备名/平台只在 GET /auth/device-requests 里：事件到达后由 UI 触发一次刷新
             // （refresh_trust 自带 loading 去重；不在 worker pump 里做网络）。
             self.refresh_trust();
-            self.notify_device_request(&request_id);
+            self.notify_device_request(&event_label, &request_id, server_time_ms);
         }
         if effect.resolved {
             if self
@@ -169,36 +169,28 @@ impl PodApp {
         self.pending_route_sync = false;
     }
 
-    /// 托盘提示（有托盘时）：新设备请求弹原生 Toast；点击回「Pod系统」会话。
-    /// 失败降级为页内提示 + 任务栏闪烁（不阻塞、不 panic；与既有 `maybe_notify` 同口径）。
-    fn notify_device_request(&mut self, request_id: &str) {
-        let Some(notice) = self.pod_system.get(request_id).cloned() else {
-            return;
-        };
-        if !self.authenticated() || self.quitting || !self.tray_available() {
+    /// H2：设备请求通知与消息共用 NotificationGate + 同一 host flags（应用开关 / notifications_ready /
+    /// 前台 window_visible / A2 activeId）。gate 负责 created-only、requestId 去重（抑制前记录）、
+    /// 开关/前台 PodSystem 抑制与 canonical 文案；全局弹窗/未读/PodSystem store 仍 host。
+    /// 保留 tray_available/quitting/demo 等 host 前置；Show 的 conversation_id "pod_system" 仅对点击
+    /// 路由映射为内部 route id "pod-system"。
+    fn notify_device_request(&mut self, event: &str, request_id: &str, server_time_ms: i64) {
+        if self.demo_mode || self.quitting || !self.tray_available() {
             return;
         }
-        let body = pod_system::notification_body(&notice);
-        match self
-            .toast
-            .show_for(Some(POD_SYSTEM_ROUTE_ID), POD_SYSTEM_TITLE, &body)
-        {
-            Ok(()) => {
-                info!("app", "新设备请求托盘提示已弹出（request={request_id}）");
-            }
-            Err(error) => {
-                let now = self.frame_time;
-                let detail = match error {
-                    ToastError::Busy => "通知过密，已降级为页内提示".to_owned(),
-                    other => other.to_string(),
-                };
-                self.set_notice(format!("新设备请求（{detail}）"), now);
-                self.attention_request = true;
-                warn!(
-                    "app",
-                    "设备请求托盘提示降级（新设备请求仍在「Pod系统」与弹窗中）：{detail}"
-                );
-            }
+        let host = self.notification_host_for_current_session();
+        let action = self.notification_gate.dispatch(
+            NotificationInput::DeviceRequest {
+                event: event.to_owned(),
+                request_id: request_id.to_owned(),
+                server_time_ms,
+            },
+            &host,
+            self.notification_time_ms(),
+        );
+        if let NotificationAction::Show(content) = action {
+            self.show_notification_content(&content, "新设备请求");
+            info!("app", "新设备请求托盘提示已弹出（request={request_id}）");
         }
     }
 }

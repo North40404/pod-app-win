@@ -245,11 +245,17 @@ struct RowIdentity {
     client_msg_id: Option<String>,
 }
 
-/// 列表本帧向宿主发出的请求（宿主转成 worker 命令；演示模式恒为默认值）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 列表本帧向宿主发出的请求（宿主转成 worker 命令/引用动作；演示模式仅 quote 可本地用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListRequests {
     /// 请求加载更早一页（真实模式：宿主按 `beforeSeq` 查本地库；含「正在加载」去重）。
     pub load_earlier: bool,
+    /// H5：整气泡右键「引用」选中的目标（仅主窗口、可引用消息）。
+    pub quote: Option<crate::quote::QuoteTarget>,
+    /// task-126：整气泡右键「复制文本」的原文（非空 text；宿主写剪贴板并提示「已复制」）。
+    pub copy_text: Option<String>,
+    /// H5：点击引用块请求 jump（本地命中零网络 / 窗口外只读 context）。
+    pub jump_quote: Option<crate::quote::QuoteTarget>,
 }
 
 /// 每会话滚动记忆（§4.2：切走保存草稿与锚点，返回时恢复；无记录则贴底）。
@@ -318,6 +324,10 @@ pub struct ChatListState {
     history_has_more: bool,
     /// 真实模式「正在加载更早一页」（宿主注入；true 时不再发请求）。
     history_loading: bool,
+    /// 真实模式：本地已无更早、可由**用户上滑**触发显式远端 `load_older_messages`。
+    history_remote_older: bool,
+    /// 自上次更早分页请求以来，是否观察到真实的上滑手势（远端回源必须由此触发）。
+    user_scrolled_up: bool,
     conversation: Option<ConversationId>,
     has_layout: bool,
     params: LayoutParams,
@@ -354,6 +364,11 @@ pub struct ChatListState {
     last_load_at: f64,
     /// 会话滚动记忆（最多 [`MAX_CONVERSATION_MEMORY`] 个）。
     memory: HashMap<ConversationId, ConversationMemory>,
+    /// H5：主窗口可引用（非只读/非 transient）；transient 禁右键「引用」/禁再次 jump。
+    allow_quote: bool,
+    allow_quote_jump: bool,
+    /// H5：短时高亮目标 seq（本地 jump / 临时引用窗口 target）。
+    highlight_seq: Option<i64>,
     diagnostics: ListDiagnostics,
 }
 
@@ -367,6 +382,8 @@ impl ChatListState {
             external_paging: false,
             history_has_more: false,
             history_loading: false,
+            history_remote_older: false,
+            user_scrolled_up: false,
             conversation: None,
             has_layout: false,
             params: LayoutParams::default(),
@@ -388,6 +405,9 @@ impl ChatListState {
             missed: 0,
             last_load_at: 0.0,
             memory: HashMap::new(),
+            allow_quote: false,
+            allow_quote_jump: false,
+            highlight_seq: None,
             diagnostics: ListDiagnostics::default(),
         }
     }
@@ -403,6 +423,49 @@ impl ChatListState {
         self.external_paging = external;
         self.history_has_more = has_more;
         self.history_loading = loading;
+    }
+
+    /// H5：由 chat 每帧注入引用交互权限（transient/只读关；主窗口非只读开）。
+    pub fn set_quote_interactions(&mut self, allow_quote: bool, allow_jump: bool) {
+        self.allow_quote = allow_quote;
+        self.allow_quote_jump = allow_jump;
+    }
+
+    /// H5：设置/清除当前高亮消息 seq（2s 高亮由 chat 计时清；transient 高亮 target）。
+    pub fn set_highlight_seq(&mut self, seq: Option<i64>) {
+        self.highlight_seq = seq;
+    }
+
+    /// H5：本地引用跳转 → 下一帧一次性程序偏移滚动到目标行（不重载、不改未读）。
+    /// 返回 false 表示目标不在当前已加载窗口（调用方转远端 jump 或提示）。
+    pub fn scroll_to_message(&mut self, conversation_id: ConversationId, seq: i64) -> bool {
+        if seq <= 0 {
+            return false;
+        }
+        let key = RowKey {
+            conversation_id,
+            seq: RowSeq::Settled(u64::try_from(seq).unwrap_or(0)),
+        };
+        let Some(slot) = self.slot_of_key.get(&key).copied() else {
+            return false;
+        };
+        let Some(top) = self.index.top_of(slot) else {
+            return false;
+        };
+        // 目标行放在视口上沿附近（留一行外壳呼吸位）；不贴底，下一帧按一次性偏移滚过去。
+        self.program_offset = Some((top - self.row_shell_padding_y).max(0.0));
+        self.stick_bottom = false;
+        self.anchor = None;
+        self.missed = 0;
+        true
+    }
+
+    /// 真实模式：本地 `has_more=false` 但远端历史仍可显式回源（或失败可重试）。
+    ///
+    /// 远端回源**只由用户上滑触发**（观察自 `smooth_scroll_delta` 或拖动的上移手势）；
+    /// 不能因为短窗口顶部在视口内就自动联网（与本地 `messages_before` 分页区分）。
+    pub fn set_history_remote_older(&mut self, enabled: bool) {
+        self.history_remote_older = enabled;
     }
 
     /// 设置→诊断：是否显示 U2/U3 性能诊断浮层（不影响滚动/新消息按钮）。
@@ -439,8 +502,16 @@ impl ChatListState {
         // 2. 本帧滚动目标（来自上一帧的锚点/贴底/一次性程序偏移），滚轮先显式并入。
         //    程序滚动帧（回到底部/前插锚点补偿）由一次性偏移优先，滚轮只消费不抢跳。
         let programmatic = self.program_offset.is_some();
+        // 上滑手势必须先于 `apply_wheel` 消费 `smooth_scroll_delta` 捕获；即使内容不足一屏
+        // （滚轮在边界被令为 Idle），用户仍算「向上滑了」一次，可触发显式远端回源。
+        let raw_scroll_up = !programmatic
+            && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+            && ui.input(|input| input.smooth_scroll_delta.y > 0.0);
         let requested = self.requested_offset();
         let (requested, wheel_intent) = self.apply_wheel(ui, requested, programmatic);
+        if raw_scroll_up {
+            self.user_scrolled_up = true;
+        }
         // 测量前锚点按「滚轮已并入」的本帧实际目标偏移记录，供测高修正补偿（§3.4 第 6 步）。
         let pre_anchor = self.anchor_at_offset(requested);
 
@@ -454,6 +525,7 @@ impl ChatListState {
             .content_margin(0.0)
             .vertical_scroll_offset(requested);
         let mut frame = FrameDiagnostics::default();
+        let mut row_interaction: Option<measure::RowInteraction> = None;
         let output = scroll.show_viewport(ui, |ui, viewport| {
             // 3.1 宽度桶（含 120ms 去抖；只有宽度/字号/rich_text/字体族变化 bump epoch，S6）。
             let inner_width = ui.available_width();
@@ -474,7 +546,7 @@ impl ChatListState {
             let (first, last) = self.visible_range(viewport);
             frame.first = first;
             frame.last = last;
-            self.paint_rows(ui, messages, theme, content_rect, first, last);
+            row_interaction = self.paint_rows(ui, messages, theme, content_rect, first, last);
 
             // 3.5 上滑加载更早（只在阅读历史时触发，首页/贴底不触发）。
             frame.load_request = self.should_load_earlier(viewport, now);
@@ -495,9 +567,20 @@ impl ChatListState {
             if self.external_paging {
                 requests.load_earlier = true;
                 self.last_load_at = now;
+                // 每次更早请求后重新要求一次用户上滑（尤其远端页不能用上一 gesture 自动续页）。
+                self.user_scrolled_up = false;
             } else {
                 self.load_earlier(messages, theme, now);
                 ui.ctx().request_repaint();
+            }
+        }
+
+        // 5.1 H5：引用交互（整气泡右键「引用」/ 点击引用块 jump）回报宿主。
+        if let Some(action) = row_interaction {
+            match action {
+                measure::RowInteraction::CopyText(text) => requests.copy_text = Some(text),
+                measure::RowInteraction::Quote(target) => requests.quote = Some(target),
+                measure::RowInteraction::JumpQuote(target) => requests.jump_quote = Some(target),
             }
         }
 
@@ -538,7 +621,7 @@ impl ChatListState {
         if self.external_paging {
             if self.history_loading {
                 "加载更早中…"
-            } else if self.history_has_more {
+            } else if self.history_has_more || self.history_remote_older {
                 "上滑加载更早"
             } else {
                 "已到最早"
@@ -701,6 +784,7 @@ impl ChatListState {
         self.total = len;
         self.measured.clear();
         self.missed = 0;
+        self.user_scrolled_up = false;
         self.program_offset = None;
         self.pending_width = None;
         self.last_offset = 0.0;
@@ -906,7 +990,13 @@ impl ChatListState {
     fn should_load_earlier(&self, viewport: Rect, now: f64) -> bool {
         let viewport_height = viewport.height().max(1.0);
         if self.external_paging {
-            if !self.history_has_more || self.history_loading {
+            if self.history_loading {
+                return false;
+            }
+            // 本地页照旧可自动补齐短窗口；远端回源（本地已耗尽）必须由真实上滑手势触发。
+            let local_ready = self.history_has_more;
+            let remote_ready = self.history_remote_older && self.user_scrolled_up;
+            if !local_ready && !remote_ready {
                 return false;
             }
             if now - self.last_load_at < LOAD_COOLDOWN_SECONDS {
@@ -1016,6 +1106,9 @@ impl ChatListState {
         let distance_from_bottom = (max_offset - new_offset).max(0.0);
         // 视口相对上一帧是否上移（滚动条向上拖动时也用于阻止重新贴底）。
         let moved_up = new_offset < self.last_offset - 0.01;
+        if user_input && moved_up {
+            self.user_scrolled_up = true;
+        }
         let mut stick = self.stick_bottom;
         if stick {
             // 用户主动上滚（或拖动超过阈值）才离开贴底；程序测高修正不打断贴底。
@@ -1131,7 +1224,8 @@ impl ChatListState {
         content_rect: Rect,
         first: usize,
         last: usize,
-    ) {
+    ) -> Option<measure::RowInteraction> {
+        let mut interaction = None;
         for slot in first..=last {
             let Some(top) = self.index.top_of(u32::try_from(slot).unwrap_or(u32::MAX)) else {
                 break;
@@ -1146,8 +1240,21 @@ impl ChatListState {
                 egui::pos2(content_rect.left(), content_rect.top() + top),
                 egui::vec2(content_rect.width(), height),
             );
-            paint_row(ui, theme, message, row_rect, &self.params);
+            let highlighted = self.highlight_seq == Some(message.seq);
+            if let Some(action) = paint_row(
+                ui,
+                theme,
+                message,
+                row_rect,
+                &self.params,
+                self.allow_quote,
+                self.allow_quote_jump,
+                highlighted,
+            ) {
+                interaction = Some(action);
+            }
         }
+        interaction
     }
 
     /// 覆盖层：左下 HUD（虚拟化/性能指标）与「回到底部 / N 条新消息」按钮（§4.3/§8.3）。
@@ -1398,6 +1505,9 @@ mod tests {
             delivery: DeliveryState::Synced,
             client_msg_id: None,
             message_id: None,
+            reply_to_id: None,
+            reply_to_seq: None,
+            quote_preview: None,
         }
     }
 
@@ -1865,6 +1975,9 @@ mod tests {
                 delivery: DeliveryState::Synced,
                 client_msg_id: None,
                 message_id: None,
+                reply_to_id: None,
+                reply_to_seq: None,
+                quote_preview: None,
             },
         ];
         let mut state = ChatListState::new(false);
@@ -2549,6 +2662,9 @@ mod tests {
                 delivery: DeliveryState::Synced,
                 client_msg_id: None,
                 message_id: None,
+                reply_to_id: None,
+                reply_to_seq: None,
+                quote_preview: None,
             },
         ];
         let mut state = ChatListState::new(false);
@@ -2635,5 +2751,43 @@ mod tests {
         assert!(state.show_diagnostics);
         state.set_show_diagnostics(false);
         assert!(!state.show_diagnostics);
+    }
+
+    /// 远端更早历史只能在本地耗尽后由**真实上滑**触发；短窗口（已贴底、视口在顶）不能自动联网。
+    #[test]
+    fn remote_older_requires_user_up_scroll_and_stops_at_exhausted() {
+        let theme = theme();
+        let messages = real_window(100, 150);
+        let mut state = external_state_with(&theme, &messages);
+        state.last_viewport_h = 480.0;
+        state.last_load_at = 0.0;
+        let near_top = Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(600.0, 480.0));
+        // 本地无更多，但远端未知/可重试。
+        state.set_history_paging(true, false, false);
+        state.set_history_remote_older(true);
+        assert_eq!(state.history_hint(), "上滑加载更早");
+        assert!(
+            !state.should_load_earlier(near_top, 10.0),
+            "未上滑不能自动远端回源"
+        );
+        state.user_scrolled_up = true;
+        assert!(
+            state.should_load_earlier(near_top, 10.0),
+            "用户上滑后可触发远端"
+        );
+        // 在途 / 失败重试由宿主 loading 与 remote_older 分别控制。
+        state.set_history_paging(true, false, true);
+        state.set_history_remote_older(true);
+        assert!(!state.should_load_earlier(near_top, 10.0), "远端在途去重");
+        state.set_history_paging(true, false, false);
+        assert!(state.should_load_earlier(near_top, 10.0), "失败保留可重试");
+        // exhausted：不再请求，文案回「已到最早」。
+        state.set_history_remote_older(false);
+        assert!(!state.should_load_earlier(near_top, 10.0));
+        assert_eq!(state.history_hint(), "已到最早");
+        // 本地仍 has_more 时维持旧行为（不要求用户手势字段）。
+        state.set_history_paging(true, true, false);
+        state.user_scrolled_up = false;
+        assert!(state.should_load_earlier(near_top, 10.0));
     }
 }

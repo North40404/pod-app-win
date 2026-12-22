@@ -16,6 +16,7 @@ fn send_is_optimistic_then_settles() {
             text: "你好".to_owned(),
             client_msg_id: "cm-1-1".to_owned(),
             at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
         })
         .expect("入队发送");
 
@@ -69,6 +70,7 @@ fn load_earlier_messages_returns_before_seq_page() {
                 text: "你好".to_owned(),
                 client_msg_id: format!("cm-{seq}"),
                 at_ms: 1_766_580_000_000,
+                reply_to_message_id: None,
             })
             .expect("入队发送");
         wait_event(&handle, Duration::from_secs(5), |event| {
@@ -171,6 +173,7 @@ fn send_failure_marks_failed_and_retry_reuses_idempotency_key() {
             text: "你好".to_owned(),
             client_msg_id: "cm-1-2".to_owned(),
             at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
         })
         .expect("入队发送");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -230,6 +233,7 @@ fn send_to_detached_agent_reports_waiting_for_bridge() {
             text: "你好".to_owned(),
             client_msg_id: "cm-detached-1".to_owned(),
             at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
         })
         .expect("入队发送");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -282,6 +286,7 @@ fn load_messages_returns_while_send_is_in_flight() {
             text: "你好".to_owned(),
             client_msg_id: "cm-slow-1".to_owned(),
             at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
         })
         .expect("入队发送");
     wait_until(Duration::from_secs(2), "慢发送请求已开始", || {
@@ -323,6 +328,7 @@ fn send_timeout_marks_failed_so_retry_is_available() {
             text: "你好".to_owned(),
             client_msg_id: "cm-timeout-1".to_owned(),
             at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
         })
         .expect("入队发送");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -349,5 +355,198 @@ fn send_timeout_marks_failed_so_retry_is_available() {
     assert!(
         failed,
         "发送超时后必须有 MessageUpdated(failed)（可重试入口）：{events:?}"
+    );
+}
+
+/// H5：Windows Send 把 reply_to_message_id 传入 core；乐观行/结算行回复双字段来自 core
+/// local resolver（不是 UI 另算）。附件发送走同一 handle_send 参数（compile-time 共享）。
+#[test]
+fn reply_send_carries_reply_to_message_id_into_optimistic_and_settled_rows() {
+    let transport = Arc::new(ScriptTransport::new());
+    let handle = spawn_worker(Arc::clone(&transport), Duration::from_secs(2));
+    login_and_sync(&handle, &transport);
+
+    transport.respond_ok(send_json(1));
+    handle
+        .command(UiCommand::Send {
+            view_id: view::view_id("c1"),
+            protocol_id: "c1".to_owned(),
+            text: "被引用的原文".to_owned(),
+            client_msg_id: "cm-target".to_owned(),
+            at_ms: 1_766_580_000_000,
+            reply_to_message_id: None,
+        })
+        .expect("入队目标发送");
+    let _ = wait_event(&handle, Duration::from_secs(5), |event| {
+        matches!(event, WorkerEvent::SendSettled { .. })
+    });
+
+    let mut reply_response = send_json(2);
+    reply_response["message"]["replyTo"] = serde_json::json!({"messageId": "m1", "seq": 1});
+    transport.respond_ok(reply_response);
+    handle
+        .command(UiCommand::Send {
+            view_id: view::view_id("c1"),
+            protocol_id: "c1".to_owned(),
+            text: "引用回复".to_owned(),
+            client_msg_id: "cm-reply".to_owned(),
+            at_ms: 1_766_580_001_000,
+            reply_to_message_id: Some("m1".to_owned()),
+        })
+        .expect("入队引用发送");
+    let events = wait_event(&handle, Duration::from_secs(5), |event| {
+        matches!(event, WorkerEvent::SendSettled { .. })
+    });
+    let optimistic = events.iter().find_map(|event| match event {
+        WorkerEvent::Core(inner) => inner.iter().find_map(|inner| match inner {
+            Event::MessageAppended { message, .. }
+                if message.client_msg_id.as_deref() == Some("cm-reply") =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        }),
+        _ => None,
+    });
+    let optimistic = optimistic.expect("引用发送的乐观行");
+    assert_eq!(optimistic.reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(
+        optimistic.reply_to_seq,
+        Some(1),
+        "core local resolver 必须写 reply_to_seq"
+    );
+    let settled = events.iter().any(|event| match event {
+        WorkerEvent::Core(inner) => inner.iter().any(|inner| {
+            matches!(
+                inner,
+                Event::MessageUpdated { message, .. }
+                    if message.seq == 2
+                        && message.state == pod_core::db::MessageState::Synced
+                        && message.reply_to_id.as_deref() == Some("m1")
+                        && message.reply_to_seq == Some(1)
+            )
+        }),
+        _ => false,
+    });
+    assert!(settled, "结算行应保留/权威回显 reply_to 双字段：{events:?}");
+}
+
+/// task-115：invalid_reply 是 prepare 本地失败，但 Send 已先落 optimistic pending+outbox。
+/// 必须把本次 pending 行置 failed（MessageUpdated）、保留 quote pointer、不发网络；
+/// 之后 RetrySend 可进入（不是永久 pending），且 invalid 仍在时保持 failed / 不 requeue。
+#[test]
+fn invalid_reply_fails_optimistic_row_keeps_pointer_and_is_retryable() {
+    let transport = Arc::new(ScriptTransport::new());
+    let handle = spawn_worker(Arc::clone(&transport), Duration::from_secs(2));
+    login_and_sync(&handle, &transport);
+    let urls_before = transport.urls().len();
+
+    handle
+        .command(UiCommand::Send {
+            view_id: view::view_id("c1"),
+            protocol_id: "c1".to_owned(),
+            text: "引用不存在".to_owned(),
+            client_msg_id: "cm-invalid-reply".to_owned(),
+            at_ms: 1_766_580_000_000,
+            reply_to_message_id: Some("m404".to_owned()),
+        })
+        .expect("入队 invalid_reply 发送");
+    let events = wait_event(&handle, Duration::from_secs(5), |event| {
+        matches!(event, WorkerEvent::SendSettled { .. })
+    });
+    assert_eq!(
+        transport.urls().len(),
+        urls_before,
+        "invalid_reply 不得联网"
+    );
+    let settled = events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::SendSettled {
+                result, error_code, ..
+            } => Some((result.clone(), error_code.clone())),
+            _ => None,
+        })
+        .expect("SendSettled");
+    assert!(settled.0.is_err());
+    assert_eq!(
+        settled.1.as_deref(),
+        Some("invalid_reply"),
+        "本地准备失败保留 invalid_reply 机读码"
+    );
+
+    let pending = events.iter().find_map(|event| match event {
+        WorkerEvent::Core(inner) => inner.iter().find_map(|inner| match inner {
+            Event::MessageAppended { message, .. }
+                if message.client_msg_id.as_deref() == Some("cm-invalid-reply") =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        }),
+        _ => None,
+    });
+    let pending = pending.expect("应先有 optimistic MessageAppended");
+    assert_eq!(pending.state, pod_core::db::MessageState::Pending);
+    assert_eq!(pending.reply_to_id.as_deref(), Some("m404"));
+    assert_eq!(pending.reply_to_seq, None);
+
+    let failed = events.iter().find_map(|event| match event {
+        WorkerEvent::Core(inner) => inner.iter().find_map(|inner| match inner {
+            Event::MessageUpdated { message, .. }
+                if message.client_msg_id.as_deref() == Some("cm-invalid-reply")
+                    && message.state == pod_core::db::MessageState::Failed =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        }),
+        _ => None,
+    });
+    let failed = failed
+        .expect("prepare 本地错误后必须有 MessageUpdated(failed)：不能永久 pending（task-115）");
+    assert_eq!(
+        failed.reply_to_id.as_deref(),
+        Some("m404"),
+        "失败行必须保留 quote pointer（可显示 quote block）"
+    );
+    assert_eq!(failed.reply_to_seq, None, "invalid target 不伪造 seq");
+
+    // RetrySend 可用：不因 pending 永久化而被忽略；invalid 仍在时返回错误并保持 failed。
+    let urls_before_retry = transport.urls().len();
+    handle
+        .command(UiCommand::RetrySend {
+            protocol_id: "c1".to_owned(),
+            text: "引用不存在".to_owned(),
+            client_msg_id: "cm-invalid-reply".to_owned(),
+        })
+        .expect("入队重试");
+    let retry_events = wait_event(&handle, Duration::from_secs(5), |event| {
+        matches!(event, WorkerEvent::RetrySettled(_))
+    });
+    let retry = retry_events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::RetrySettled(result) => Some(result.clone()),
+            _ => None,
+        })
+        .expect("RetrySettled");
+    assert!(retry.is_err(), "invalid pointer 仍存在时重试应失败而非成功");
+    assert_eq!(
+        transport.urls().len(),
+        urls_before_retry,
+        "重试 invalid_reply 不得联网"
+    );
+    assert!(
+        !retry_events.iter().any(|event| match event {
+            WorkerEvent::Core(inner) => inner.iter().any(|inner| matches!(
+                inner,
+                Event::MessageUpdated { message, .. }
+                    if message.client_msg_id.as_deref() == Some("cm-invalid-reply")
+                        && message.state == pod_core::db::MessageState::Pending
+            )),
+            _ => false,
+        }),
+        "invalid_reply 不得把 failed 行重新 reqqueue 成 pending：{retry_events:?}"
     );
 }

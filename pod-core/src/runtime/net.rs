@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::crypto::{KeyId, RecoverySeed};
 use crate::db;
 use crate::error::CoreError;
-use crate::net::{ApiClient, AuthSession, HttpTransport, SessionInfo};
+use crate::net::{AccountProfile, ApiClient, AuthSession, HttpTransport, SessionInfo};
 use crate::protocol::types::{AttachmentRef, Conversation, SendMessageRequest};
 
 /// 本地 `meta` 键：服务端 origin（`scheme://host[:port]`，草案 §2.1）。
@@ -37,6 +37,8 @@ pub const META_ACCOUNT_ID: &str = "net.accountId";
 pub const META_DEVICE_ID: &str = "net.deviceId";
 /// 本地 `meta` 键：设备密钥 `keyId`（`KeyStore` 查找键，core/03 §5.2）。
 pub const META_KEY_ID: &str = "net.keyId";
+/// 本地 `meta` 键：本人 `AccountProfile` JSON（登录/资料更新/同步文档回填；不含凭证）。
+pub const META_ACCOUNT_PROFILE: &str = "account_profile_json";
 
 /// `Core` 持有的网络依赖（`Clone` 廉价：共享传输与认证会话）。
 #[derive(Clone)]
@@ -137,6 +139,20 @@ pub(crate) fn is_usable_stored_identity(identity: &StoredIdentity) -> bool {
         && KeyId::parse(identity.key_id.clone()).is_ok()
 }
 
+/// 读取本地缓存的本人 `AccountProfile`；缺失 → `None`；损坏 → 告警并 `None`（不让启动失败）。
+pub(crate) fn load_account_profile(db: &db::LocalDb) -> Result<Option<AccountProfile>, CoreError> {
+    let Some(raw) = db.meta_get(META_ACCOUNT_PROFILE)? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<AccountProfile>(&raw) {
+        Ok(profile) => Ok(Some(profile)),
+        Err(error) => {
+            tracing::warn!(%error, "本地 account_profile_json 损坏，忽略");
+            Ok(None)
+        }
+    }
+}
+
 /// `GET /conversations` 会话摘要 → 本地结构 upsert（**不**覆盖本地已读/未读/草稿；
 /// core/02 §10.2 应用规则）。
 pub(crate) fn upsert_from_conversation(dto: &Conversation) -> db::ConversationUpsert {
@@ -172,11 +188,15 @@ pub(crate) fn upsert_from_sync(dto: &crate::net::dto::ConversationSync) -> db::C
     }
 }
 
-/// 本地消息行 → 发送请求（重试路径复用行内正文/附件快照；`replyTo` 由调用方补）。
-pub(crate) fn send_request_from_row(
-    row: &db::MessageRow,
-    reply_to: Option<crate::protocol::types::ReplyRef>,
-) -> SendMessageRequest {
+/// 本地消息行 → 发送请求（重试/新发复用行内正文/附件/引用快照；replyTo 只来自 row pair）。
+pub(crate) fn send_request_from_row(row: &db::MessageRow) -> SendMessageRequest {
+    let reply_to = match (&row.reply_to_id, row.reply_to_seq) {
+        (Some(message_id), Some(seq)) => Some(crate::protocol::types::ReplyRef {
+            message_id: message_id.clone(),
+            seq,
+        }),
+        _ => None,
+    };
     let attachments = row
         .attachments
         .iter()
@@ -1858,7 +1878,7 @@ mod tests {
             }
         }));
         let summary = core
-            .update_agent("a1", Some("  新名字  "), None)
+            .update_agent("a1", Some("  新名字  "), None, None)
             .await
             .expect("更新 agent");
         assert_eq!(summary.agent_id, "a1");
@@ -1877,7 +1897,7 @@ mod tests {
             body.get("visibility").is_none(),
             "未改动可见性时 PATCH 不带该字段：{body}"
         );
-        assert!(body.get("avatar").is_none(), "无头像入口，不上送 avatar");
+        assert!(body.get("avatar").is_none(), "avatar=None 不上送 avatar");
     }
 
     /// 可见性收紧为 private（旧数据）：PATCH 同时带 name + visibility。
@@ -1900,7 +1920,7 @@ mod tests {
             }
         }));
         let summary = core
-            .update_agent("a2", None, Some("private"))
+            .update_agent("a2", None, None, Some("private"))
             .await
             .expect("只改可见性");
         assert_eq!(summary.agent_id, "a2");
@@ -1935,7 +1955,7 @@ mod tests {
             ),
         ] {
             let error = core
-                .update_agent(agent_id, name, visibility)
+                .update_agent(agent_id, name, None, visibility)
                 .await
                 .expect_err("非法入参必须本地失败");
             match error {
@@ -1948,7 +1968,7 @@ mod tests {
         }
         let long = "名".repeat(crate::runtime::AGENT_NAME_MAX_CHARS + 1);
         let error = core
-            .update_agent("a1", Some(&long), None)
+            .update_agent("a1", Some(&long), None, None)
             .await
             .expect_err("超长");
         assert_eq!(error.code(), Some(codes::INVALID_AGENT_NAME));
@@ -1968,7 +1988,7 @@ mod tests {
         let _ = core.drain_events();
         transport.respond_error(403, codes::FORBIDDEN_OWNER, "只有 owner 能修改该 agent");
         let error = core
-            .update_agent("a1", Some("新名字"), None)
+            .update_agent("a1", Some("新名字"), None, None)
             .await
             .expect_err("403");
         match &error {
@@ -1987,14 +2007,14 @@ mod tests {
         // 404 agent_not_found：UI 据此提示「不存在/已删除」。
         transport.respond_error(404, codes::AGENT_NOT_FOUND, "agent 不存在");
         let error = core
-            .update_agent("a9", Some("新名字"), None)
+            .update_agent("a9", Some("新名字"), None, None)
             .await
             .expect_err("404");
         assert_eq!(error.code(), Some(codes::AGENT_NOT_FOUND));
         // 401 → 统一 AuthRequired（清 token + 事件），不当作业务错误。
         transport.respond_error(401, codes::INVALID_TOKEN, "token 已失效");
         let error = core
-            .update_agent("a1", Some("新名字"), None)
+            .update_agent("a1", Some("新名字"), None, None)
             .await
             .expect_err("401");
         assert!(matches!(
@@ -2469,6 +2489,763 @@ mod tests {
         assert_eq!(
             core.stored_server_origin().expect("origin").as_deref(),
             Some(ORIGIN)
+        );
+    }
+    // -----------------------------------------------------------------
+    // 本人资料更新（PATCH /auth/me；2026-12-19）
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn update_profile_patches_nickname_and_avatar_then_caches_response() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        let initial = core
+            .account_profile()
+            .cloned()
+            .expect("注册成功后缓存本人资料");
+        assert_eq!(initial.account_id, ACCOUNT);
+        assert_eq!(initial.nickname, "新用户");
+        assert_eq!(initial.avatar, "");
+
+        transport.respond_ok(serde_json::json!({
+            "ok": true,
+            "account": {
+                "accountId": ACCOUNT,
+                "nickname": "阿岚新名",
+                "avatar": "data:image/png;base64,AAAA",
+                "createdAt": SERVER_TIME,
+            }
+        }));
+        let profile = core
+            .update_profile(Some("阿岚新名"), Some("data:image/png;base64,AAAA"))
+            .await
+            .expect("更新本人资料");
+        assert_eq!(profile.account_id, ACCOUNT);
+        assert_eq!(profile.nickname, "阿岚新名");
+        assert_eq!(profile.avatar, "data:image/png;base64,AAAA");
+        assert_eq!(profile.created_at, SERVER_TIME);
+        assert_eq!(
+            core.account_profile(),
+            Some(&profile),
+            "成功即更新本地内存 AccountProfile"
+        );
+
+        let request = transport.last_request().expect("update profile request");
+        assert_eq!(request.method, crate::net::HttpMethod::Patch);
+        assert_eq!(request.url, format!("{ORIGIN}/auth/me"));
+        assert!(request.has_bearer_auth());
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["nickname"], "阿岚新名");
+        assert_eq!(body["avatar"], "data:image/png;base64,AAAA");
+        assert_eq!(body.as_object().expect("object").len(), 2);
+
+        // 只改头像（空串 = 清空）：body 不带 nickname 键；返回资料以服务端为准。
+        transport.respond_ok(serde_json::json!({
+            "ok": true,
+            "account": {
+                "accountId": ACCOUNT,
+                "nickname": "阿岚新名",
+                "avatar": "",
+                "createdAt": SERVER_TIME,
+            }
+        }));
+        let cleared = core.update_profile(None, Some("")).await.expect("清空头像");
+        assert_eq!(cleared.nickname, "阿岚新名");
+        assert_eq!(cleared.avatar, "");
+        assert_eq!(core.account_profile(), Some(&cleared));
+        let request = transport.last_request().expect("clear avatar request");
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["avatar"], "");
+        assert!(
+            body.get("nickname").is_none(),
+            "只改 avatar 时不得发送 nickname：{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_profile_errors_and_empty_patch_leave_cached_profile_unchanged() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        let before = core.account_profile().cloned().expect("初始资料");
+
+        // 两字段都没给：本地 invalid_request，不联网、不改缓存。
+        let requests_before = transport.request_count();
+        let error = core.update_profile(None, None).await.expect_err("空 patch");
+        assert_eq!(error.code(), Some(codes::INVALID_REQUEST));
+        assert_eq!(
+            transport.request_count(),
+            requests_before,
+            "本地校验失败不得联网"
+        );
+        assert_eq!(core.account_profile().cloned(), Some(before.clone()));
+
+        // 服务端 400：透传 code/message，不更改本地资料。
+        transport.respond_error(400, codes::INVALID_NICKNAME, "昵称不合法");
+        let error = core
+            .update_profile(Some("x"), Some("data:image/png;base64,AAAA"))
+            .await
+            .expect_err("400");
+        match error {
+            CoreError::Protocol {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(code, codes::INVALID_NICKNAME);
+                assert_eq!(message, "昵称不合法");
+            }
+            other => panic!("期望 Protocol 400，实际 {other:?}"),
+        }
+        assert_eq!(
+            core.account_profile().cloned(),
+            Some(before.clone()),
+            "失败不得改本地 AccountProfile"
+        );
+
+        // 401 走统一 AuthRequired 出口（清 token），但同样不得改写已缓存的本人资料。
+        transport.respond_error(401, codes::INVALID_TOKEN, "token 已失效");
+        let error = core
+            .update_profile(Some("仍未成功"), None)
+            .await
+            .expect_err("401");
+        assert!(matches!(
+            error,
+            CoreError::AuthRequired {
+                reason: AuthRequiredReason::TokenRejected
+            }
+        ));
+        assert!(!core.session().has_token());
+        assert_eq!(core.account_profile().cloned(), Some(before));
+    }
+
+    #[tokio::test]
+    async fn refresh_sync_doc_account_updates_cached_profile() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        transport.respond_ok(serde_json::json!({
+            "rev": 601,
+            "doc": {
+                "rev": 601,
+                "account": {
+                    "accountId": ACCOUNT,
+                    "nickname": "另一台设备改的名",
+                    "avatar": "data:image/png;base64,BBBB",
+                    "createdAt": SERVER_TIME,
+                },
+                "conversations": [],
+                "cursors": []
+            }
+        }));
+        assert_eq!(core.refresh_sync().await.expect("refresh sync"), 601);
+        let profile = core.account_profile().expect("sync doc 带 account");
+        assert_eq!(profile.nickname, "另一台设备改的名");
+        assert_eq!(profile.avatar, "data:image/png;base64,BBBB");
+        assert_eq!(profile.created_at, SERVER_TIME);
+    }
+
+    #[tokio::test]
+    async fn refresh_sync_ignores_account_snapshot_for_another_account() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        let before = core.account_profile().cloned();
+        transport.respond_ok(serde_json::json!({
+            "rev": 602,
+            "doc": {
+                "rev": 602,
+                "account": {
+                    "accountId": "acc0000000002",
+                    "nickname": "别的账号",
+                    "avatar": "",
+                    "createdAt": SERVER_TIME,
+                },
+                "conversations": [],
+                "cursors": []
+            }
+        }));
+        assert_eq!(core.refresh_sync().await.expect("refresh sync"), 602);
+        assert_eq!(
+            core.account_profile().cloned(),
+            before,
+            "不匹配当前 accountId 的快照必须忽略"
+        );
+    }
+    // -----------------------------------------------------------------
+    // 自有 agent 头像（PATCH /agents/{id} 的 avatar；2026-12-19）
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn update_agent_avatar_only_patches_avatar_and_returns_updated_summary() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        transport.respond_ok(serde_json::json!({
+            "ok": true,
+            "agent": {
+                "agentId": "a1",
+                "ownerAccountId": "acc0000000001",
+                "name": "旧助手",
+                "avatar": "data:image/png;base64,AAAA",
+                "visibility": "private",
+                "createdAt": SERVER_TIME,
+                "deletedAt": null,
+                "online": false,
+                "attachment": null
+            }
+        }));
+        let summary = core
+            .update_agent("a1", None, Some("data:image/png;base64,AAAA"), None)
+            .await
+            .expect("只改头像");
+        assert_eq!(summary.agent_id, "a1");
+        assert_eq!(summary.name, "旧助手");
+        assert_eq!(summary.avatar, "data:image/png;base64,AAAA");
+        let request = transport.last_request().expect("avatar request");
+        assert_eq!(request.method, crate::net::HttpMethod::Patch);
+        assert_eq!(request.url, format!("{ORIGIN}/agents/a1"));
+        assert!(request.has_bearer_auth());
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["avatar"], "data:image/png;base64,AAAA");
+        assert!(
+            body.get("name").is_none(),
+            "avatar-only 不得带 name：{body}"
+        );
+        assert!(
+            body.get("visibility").is_none(),
+            "avatar-only 不得带 visibility：{body}"
+        );
+
+        // Some("") = 清空，原样上送空串（不在本地拦截）；摘要使用服务端返回。
+        transport.respond_ok(serde_json::json!({
+            "ok": true,
+            "agent": {
+                "agentId": "a1",
+                "ownerAccountId": "acc0000000001",
+                "name": "旧助手",
+                "avatar": "",
+                "visibility": "private",
+                "createdAt": SERVER_TIME,
+                "deletedAt": null,
+                "online": false,
+                "attachment": null
+            }
+        }));
+        let cleared = core
+            .update_agent("a1", None, Some(""), None)
+            .await
+            .expect("清空头像");
+        assert_eq!(cleared.avatar, "");
+        let request = transport.last_request().expect("clear avatar request");
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+        assert_eq!(body["avatar"], "");
+        assert!(body.get("name").is_none());
+        assert!(body.get("visibility").is_none());
+
+        // avatar=None 且 name/visibility 也 None：仍按“至少一项”本地 400，不联网。
+        let count = transport.request_count();
+        let error = core
+            .update_agent("a1", None, None, None)
+            .await
+            .expect_err("nothing to update");
+        assert_eq!(error.code(), Some(codes::INVALID_REQUEST));
+        assert_eq!(transport.request_count(), count);
+    }
+    fn context_message(
+        id: &str,
+        seq: i64,
+        sender_kind: &str,
+        reply: Option<(&str, i64)>,
+    ) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "messageId": id,
+            "conversationId": "c1",
+            "seq": seq,
+            "sender": if sender_kind == "system" { serde_json::json!({"kind":"system"}) } else { serde_json::json!({"kind": sender_kind, "id": ACCOUNT}) },
+            "text": format!("text-{id}"),
+            "at": SERVER_TIME + seq,
+            "attachments": [],
+            "mentions": []
+        });
+        if let Some((target, target_seq)) = reply {
+            value["replyTo"] = serde_json::json!({"messageId": target, "seq": target_seq});
+        }
+        value
+    }
+
+    fn context_page(messages: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({
+            "conversationId": "c1",
+            "messages": messages,
+            "hasMore": false,
+            "lastSeq": 3,
+        })
+    }
+
+    #[tokio::test]
+    async fn conversation_preference_pin_mute_events_and_semantics() {
+        let (mut core, _transport, _) = start_registered().await;
+        for id in ["c1", "c2", "c3"] {
+            core.upsert_conversation(&ConversationUpsert::new(id, ConversationType::DmAgent))
+                .expect("登记会话");
+        }
+        let _ = core.drain_events();
+
+        core.set_conversation_pinned("c1", true, 100)
+            .expect("pin c1");
+        let events = core.drain_events();
+        assert!(
+            matches!(events.first(), Some(Event::ConversationPreferenceChanged { conversation_id, pinned_at: Some(100), muted: false, .. }) if conversation_id == "c1")
+        );
+        assert!(matches!(
+            events.get(1),
+            Some(Event::ConversationsChanged { count: 3 })
+        ));
+        // 幂等 pin：不 bump，仍发 pref→changed。
+        core.set_conversation_pinned("c1", true, 999)
+            .expect("idempotent pin");
+        let events = core.drain_events();
+        assert!(matches!(
+            events.first(),
+            Some(Event::ConversationPreferenceChanged {
+                pinned_at: Some(100),
+                ..
+            })
+        ));
+        assert_eq!(
+            core.conversations(false, 10)
+                .unwrap()
+                .iter()
+                .find(|c| c.conversation_id == "c1")
+                .unwrap()
+                .pinned_at,
+            Some(100)
+        );
+        // 新 pin：max+1（即使 at_ms 更小）严格最前。
+        core.set_conversation_pinned("c2", true, 1).expect("pin c2");
+        assert_eq!(
+            core.conversations(false, 10)
+                .unwrap()
+                .iter()
+                .find(|c| c.conversation_id == "c2")
+                .unwrap()
+                .pinned_at,
+            Some(101)
+        );
+        let order: Vec<String> = core
+            .conversations(false, 10)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.conversation_id)
+            .collect();
+        assert_eq!(order, vec!["c2", "c1", "c3"]);
+        let _ = core.drain_events();
+        // hidden 的 pinned 也参与全局 max。
+        core.hide_conversation("c1", 777).expect("hide c1");
+        let _ = core.drain_events();
+        core.set_conversation_pinned("c3", true, 1).expect("pin c3");
+        assert_eq!(
+            core.conversations(true, 10)
+                .unwrap()
+                .iter()
+                .find(|c| c.conversation_id == "c3")
+                .unwrap()
+                .pinned_at,
+            Some(102)
+        );
+        let _ = core.drain_events();
+        // unpin c2：保留 hidden c1 的 pin 不越 hidden 分区。
+        core.set_conversation_pinned("c2", false, 0)
+            .expect("unpin c2");
+        let after_unpin = core.drain_events();
+        assert!(matches!(
+            after_unpin.first(),
+            Some(Event::ConversationPreferenceChanged {
+                pinned_at: None,
+                ..
+            })
+        ));
+        let c2 = core
+            .conversations(false, 10)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.conversation_id == "c2")
+            .unwrap();
+        assert_eq!(c2.pinned_at, None);
+        assert!(!c2.muted);
+        let visible: Vec<String> = core
+            .conversations(false, 10)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.conversation_id)
+            .collect();
+        assert_eq!(visible, vec!["c3", "c2"]);
+
+        // mute：只改 muted；幂等同值也发 pref→changed；pref 先于 changed。
+        core.set_conversation_muted("c2", true).expect("mute c2");
+        let events = core.drain_events();
+        assert!(
+            matches!(events.first(), Some(Event::ConversationPreferenceChanged { conversation_id, pinned_at: None, muted: true, .. }) if conversation_id == "c2")
+        );
+        assert!(matches!(
+            events.get(1),
+            Some(Event::ConversationsChanged { count: 2 })
+        ));
+        let c2 = core
+            .conversations(false, 10)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.conversation_id == "c2")
+            .unwrap();
+        assert!(c2.muted);
+        assert_eq!(c2.unread_count, 0);
+        core.set_conversation_muted("c2", true)
+            .expect("idempotent mute");
+        let events = core.drain_events();
+        assert!(matches!(
+            events.first(),
+            Some(Event::ConversationPreferenceChanged { muted: true, .. })
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ConversationsChanged { count: 2 }))
+        );
+
+        // PodSystem / 不存在会话：NotFound，不能改任何本地状态。
+        assert!(core.set_conversation_pinned("pod_system", true, 1).is_err());
+        assert!(core.set_conversation_muted("pod_system", true).is_err());
+        assert!(core.set_conversation_pinned("c404", true, 1).is_err());
+        let _ = core.drain_events();
+    }
+
+    #[tokio::test]
+    async fn reply_pointer_h4_rejects_system_and_retry_keeps_pointer_after_target_removed() {
+        let (mut core, transport, _) = start_registered().await;
+        let mut upsert = ConversationUpsert::new("c3", ConversationType::DmAgent);
+        upsert.last_seq = 3;
+        core.upsert_conversation(&upsert).expect("登记 c3");
+        for value in [
+            serde_json::json!({"messageId":"m1","conversationId":"c3","seq":1,"sender":{"kind":"account","id":ACCOUNT},"text":"target","at":SERVER_TIME,"attachments":[],"mentions":[]}),
+            serde_json::json!({"messageId":"m2","conversationId":"c3","seq":2,"sender":{"kind":"system"},"text":"system","at":SERVER_TIME + 1,"attachments":[],"mentions":[]}),
+        ] {
+            let message: crate::protocol::types::Message =
+                serde_json::from_value(value).expect("DTO");
+            core.apply_sync_event(crate::sync::SyncEvent::MessageAppended {
+                conversation_id: "c3".to_owned(),
+                message,
+                replay: false,
+            })
+            .expect("seed");
+        }
+        let _ = core.drain_events();
+        // H-4: SYSTEM target 拒绝，零网络、零新行。
+        let requests_before = transport.request_count();
+        let page_before = core
+            .messages_page("c3", crate::db::MessageAnchor::Latest, 50)
+            .unwrap()
+            .messages
+            .len();
+        let error = core
+            .send_message_with_reply("c3", "quoted system", "cmid-sys", Some("m2"))
+            .await
+            .expect_err("system target");
+        assert_eq!(error.code(), Some(codes::INVALID_REPLY));
+        assert_eq!(transport.request_count(), requests_before);
+        assert_eq!(
+            core.messages_page("c3", crate::db::MessageAnchor::Latest, 50)
+                .unwrap()
+                .messages
+                .len(),
+            page_before
+        );
+
+        // 新发引用：消息/outbox 落 reply seq；请求带同一 pointer；失败保留 failed row。
+        transport.respond_error(500, "internal", "boom");
+        let error = core
+            .send_message_with_reply("c3", "reply", "cmid-reply-fail", Some("m1"))
+            .await
+            .expect_err("500");
+        assert!(matches!(error, CoreError::Protocol { status: 500, .. }));
+        let body = request_body(transport.last_request().as_ref().expect("send request"));
+        assert_eq!(body["replyTo"]["messageId"], "m1");
+        assert_eq!(body["replyTo"]["seq"], 1);
+        let row = core
+            .messages_page("c3", crate::db::MessageAnchor::Latest, 50)
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.client_msg_id.as_deref() == Some("cmid-reply-fail"))
+            .expect("failed row");
+        assert_eq!(row.reply_to_id.as_deref(), Some("m1"));
+        assert_eq!(row.reply_to_seq, Some(1));
+        assert_eq!(row.state, db::MessageState::Failed);
+        let _ = core.drain_events();
+        // 目标被清后 retry 仍使用 row 的同一 pointer（服务端 400 invalid_reply，不静默降级）。
+        core.test_delete_message_by_message_id("m1");
+        transport.respond_error(400, "invalid_reply", "gone");
+        let error = core
+            .retry_send("cmid-reply-fail")
+            .await
+            .expect_err("target gone");
+        assert_eq!(error.code(), Some(codes::INVALID_REPLY));
+        let retried = request_body(transport.last_request().as_ref().expect("retry request"));
+        assert_eq!(retried["replyTo"]["messageId"], "m1");
+        assert_eq!(retried["replyTo"]["seq"], 1);
+        let row = core
+            .messages_page("c3", crate::db::MessageAnchor::Latest, 50)
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.client_msg_id.as_deref() == Some("cmid-reply-fail"))
+            .expect("failed row after retry");
+        assert_eq!(row.reply_to_seq, Some(1));
+        assert_eq!(row.state, db::MessageState::Failed);
+    }
+
+    #[tokio::test]
+    async fn reply_legacy_null_seq_is_resolved_or_invalid_without_silent_drop() {
+        let (mut core, transport, _) = start_registered().await;
+        let mut upsert = ConversationUpsert::new("c3", ConversationType::DmAgent);
+        upsert.last_seq = 1;
+        core.upsert_conversation(&upsert).expect("登记 c3");
+        let message: crate::protocol::types::Message = serde_json::from_value(serde_json::json!({
+            "messageId":"m1","conversationId":"c3","seq":1,"sender":{"kind":"account","id":ACCOUNT},"text":"target","at":SERVER_TIME,"attachments":[],"mentions":[]
+        }))
+        .expect("DTO");
+        core.apply_sync_event(crate::sync::SyncEvent::MessageAppended {
+            conversation_id: "c3".to_owned(),
+            message,
+            replay: false,
+        })
+        .expect("seed");
+        let _ = core.drain_events();
+        transport.respond_error(500, "internal", "boom");
+        core.send_message_with_reply("c3", "legacy reply", "cmid-legacy", Some("m1"))
+            .await
+            .expect_err("fail first");
+        let _ = core.drain_events();
+        core.test_clear_reply_seq("cmid-legacy");
+        // 本地目标仍在 → legacy 仅内存补 seq，请求带 replyTo。
+        transport.respond_ok(serde_json::json!({"duplicate":false,"message":{"messageId":"m2","conversationId":"c3","seq":2,"sender":{"kind":"account","id":ACCOUNT},"text":"legacy reply","at":SERVER_TIME,"attachments":[],"mentions":[],"replyTo":{"messageId":"m1","seq":1}}}));
+        let settled = core.retry_send("cmid-legacy").await.expect("legacy retry");
+        assert_eq!(settled.reply_to_seq, Some(1));
+        let body = request_body(
+            transport
+                .last_request()
+                .as_ref()
+                .expect("legacy retry request"),
+        );
+        assert_eq!(body["replyTo"]["seq"], 1);
+        // legacy seq NULL + target 消失 → invalid_reply，且 failed 行不得被提前改成 pending。
+        let _ = core.drain_events();
+        transport.respond_error(500, "internal", "boom");
+        core.send_message_with_reply("c3", "legacy bad", "cmid-legacy-bad", Some("m1"))
+            .await
+            .expect_err("fail bad legacy");
+        let _ = core.drain_events();
+        core.test_clear_reply_seq("cmid-legacy-bad");
+        core.test_delete_message_by_message_id("m1");
+        let before = transport.request_count();
+        let error = core
+            .retry_send("cmid-legacy-bad")
+            .await
+            .expect_err("legacy target gone");
+        assert_eq!(error.code(), Some(codes::INVALID_REPLY));
+        assert_eq!(transport.request_count(), before);
+        let bad = core
+            .messages_page("c3", crate::db::MessageAnchor::Latest, 50)
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.client_msg_id.as_deref() == Some("cmid-legacy-bad"))
+            .expect("bad legacy row");
+        assert_eq!(
+            bad.state,
+            db::MessageState::Failed,
+            "invalid legacy must not leave pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_message_context_two_requests_and_transient_contract() {
+        let (mut core, transport, _) = start_registered().await;
+        core.upsert_conversation(&ConversationUpsert::new("c1", ConversationType::DmAgent))
+            .expect("c1");
+        let _ = core.drain_events();
+        let _ = transport.take_requests();
+        transport.respond_ok(context_page(vec![
+            context_message("m1", 1, "account", None),
+            context_message("m2", 2, "agent", Some(("m1", 1))),
+        ]));
+        transport.respond_ok(context_page(vec![context_message(
+            "m3", 3, "account", None,
+        )]));
+        let handle = core
+            .begin_message_context("c1", "m2", 2, 50)
+            .expect("begin");
+        let outcome = handle.fetch().await;
+        let window = core
+            .finish_message_context(&handle, outcome)
+            .expect("finish");
+        assert!(window.target_found);
+        assert!(window.after_loaded);
+        assert_eq!(window.after_error_code, None);
+        assert_eq!(
+            window.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let target = window.messages.iter().find(|m| m.seq == 2).unwrap();
+        assert_eq!(target.reply_to_id.as_deref(), Some("m1"));
+        assert_eq!(target.reply_to_seq, Some(1));
+        assert!(!target.is_mine);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2, "before+after exactly 2 requests");
+        assert!(
+            requests[0].url.contains("beforeSeq=3"),
+            "url={}",
+            requests[0].url
+        );
+        assert!(
+            requests[1].url.contains("afterSeq=2"),
+            "url={}",
+            requests[1].url
+        );
+        assert!(requests[0].url.contains("limit=50"));
+        assert!(
+            core.drain_events().is_empty(),
+            "success context emits no event"
+        );
+        assert!(
+            core.messages_page("c1", crate::db::MessageAnchor::Latest, 50)
+                .unwrap()
+                .messages
+                .is_empty(),
+            "context must not write DB"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_message_context_target_missing_and_after_partial() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        let _ = transport.take_requests();
+        transport.respond_ok(context_page(vec![context_message(
+            "m1", 1, "account", None,
+        )]));
+        let handle = core
+            .begin_message_context("c1", "m2", 2, 50)
+            .expect("begin missing");
+        let outcome = handle.fetch().await;
+        let window = core
+            .finish_message_context(&handle, outcome)
+            .expect("finish missing");
+        assert!(!window.target_found);
+        assert!(window.messages.is_empty());
+        assert!(!window.after_loaded);
+        assert_eq!(
+            transport.request_count(),
+            1,
+            "target missing must not send after"
+        );
+        assert!(core.drain_events().is_empty());
+
+        transport.respond_ok(context_page(vec![
+            context_message("m1", 1, "account", None),
+            context_message("m2", 2, "agent", None),
+        ]));
+        transport.respond_error(500, "internal", "boom");
+        let handle = core
+            .begin_message_context("c1", "m2", 2, 50)
+            .expect("begin partial");
+        let outcome = handle.fetch().await;
+        let window = core
+            .finish_message_context(&handle, outcome)
+            .expect("finish partial");
+        assert!(window.target_found);
+        assert!(!window.after_loaded);
+        assert_eq!(
+            window.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(window.after_error_code.as_deref(), Some("internal"));
+        assert!(
+            core.drain_events().is_empty(),
+            "non-auth after failure must emit no event"
+        );
+        // input guards
+        assert!(core.begin_message_context("c1", "m2", 0, 50).is_err());
+        assert!(
+            core.begin_message_context("c1", "m2", i64::MAX, 50)
+                .is_err()
+        );
+        assert!(core.begin_message_context("c1", "m2", 2, 0).is_err());
+        assert!(core.begin_message_context("c1", "", 2, 50).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_message_context_auth_required_before_and_after() {
+        for after in [false, true] {
+            let (mut core, transport, _) = start_registered().await;
+            let _ = core.drain_events();
+            if after {
+                transport.respond_ok(context_page(vec![
+                    context_message("m1", 1, "account", None),
+                    context_message("m2", 2, "agent", None),
+                ]));
+            }
+            transport.respond_error(401, "invalid_token", "token 已失效");
+            let handle = core
+                .begin_message_context("c1", "m2", 2, 50)
+                .expect("begin");
+            let outcome = handle.fetch().await;
+            let error = core
+                .finish_message_context(&handle, outcome)
+                .expect_err("401 must Err");
+            assert!(matches!(
+                error,
+                CoreError::AuthRequired {
+                    reason: AuthRequiredReason::TokenRejected
+                }
+            ));
+            assert!(!core.session().has_token(), "401 must clear token");
+            let events = core.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::AuthRequired { .. })),
+                "401 must emit AuthRequired"
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, Event::Error { .. })),
+                "auth context does not emit generic Error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_message_context_generation_stale_discards_and_does_not_emit_auth() {
+        let (mut core, transport, _) = start_registered().await;
+        let _ = core.drain_events();
+        transport.respond_error(401, "invalid_token", "token 已失效");
+        let handle = core
+            .begin_message_context("c1", "m2", 2, 50)
+            .expect("begin");
+        core.session().clear();
+        let outcome = handle.fetch().await;
+        let error = core
+            .finish_message_context(&handle, outcome)
+            .expect_err("stale");
+        assert!(matches!(error, CoreError::Cancelled));
+        let events = core.drain_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AuthRequired { .. })),
+            "stale generation must not emit AuthRequired"
         );
     }
 }

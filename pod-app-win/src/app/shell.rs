@@ -5,6 +5,14 @@ use super::state::*;
 use super::*;
 use crate::ui::buttons::{self, ButtonKind, ButtonSize};
 
+/// U-01：底部状态栏默认态文案 = `昵称 · 未读 N`（连接串只在顶栏；瞬时 notice 分支不动）。
+fn status_bar_default_text(nickname: Option<&str>, unread: u32) -> String {
+    match nickname {
+        Some(nickname) => format!("{nickname} · 未读 {unread}"),
+        None => "未登录".to_owned(),
+    }
+}
+
 impl PodApp {
     // ==================================================================
     // 附件/图片（task-89：下载队列/磁盘缓存/纹理/查看器/保存）
@@ -14,8 +22,8 @@ impl PodApp {
     pub(super) fn pump_attachment_actions(&mut self) {
         for action in attachments::drain_actions() {
             match action {
-                attachments::AttachmentAction::Download { file_id } => {
-                    let _ = self.enqueue(UiCommand::DownloadAttachment { file_id });
+                attachments::AttachmentAction::Download { file_id, origin } => {
+                    let _ = self.enqueue(UiCommand::DownloadAttachment { file_id, origin });
                 }
                 attachments::AttachmentAction::Save { file_id, name } => {
                     let _ = self.enqueue(UiCommand::SaveAttachment { file_id, name });
@@ -137,17 +145,9 @@ impl PodApp {
                 (text, colors.muted)
             }
             None => {
-                let base = if let Some(auth) = &self.auth {
-                    format!(
-                        "{} · {} · 未读 {}",
-                        auth.nickname,
-                        self.connection,
-                        self.conversations.iter().map(|c| c.unread).sum::<u32>()
-                    )
-                } else {
-                    "未登录".to_owned()
-                };
-                (base, colors.muted)
+                let unread = self.conversations.iter().map(|c| c.unread).sum::<u32>();
+                let nickname = self.auth.as_ref().map(|auth| auth.nickname.as_str());
+                (status_bar_default_text(nickname, unread), colors.muted)
             }
         };
 
@@ -244,12 +244,22 @@ impl PodApp {
                     .fill(colors.bg)
                     .inner_margin(Margin::same(sizes.space_l as i8)),
             )
-            .show(ui, |ui| match self.nav {
-                NavSection::Conversations => chat::detail(ui, self),
-                NavSection::Contacts => contacts::contacts_page(ui, self),
-                NavSection::Moments => moments::moments_page(ui, self),
-                NavSection::Drive => placeholders::drive(ui, self),
-                NavSection::Settings => settings::settings_page(ui, self),
+            .show(ui, |ui| {
+                if self.profile_page.is_some() {
+                    crate::ui::profile::profile_page(ui, self);
+                    return;
+                }
+                if self.group_info_page.is_some() {
+                    crate::ui::group::group_info_page(ui, self);
+                    return;
+                }
+                match self.nav {
+                    NavSection::Conversations => chat::detail(ui, self),
+                    NavSection::Contacts => contacts::contacts_page(ui, self),
+                    NavSection::Moments => moments::moments_page(ui, self),
+                    NavSection::Drive => placeholders::drive(ui, self),
+                    NavSection::Settings => settings::settings_page(ui, self),
+                }
             });
     }
 }
@@ -310,5 +320,14 @@ mod tests {
             260.0,
             "清掉 PanelState 后重新采用恢复默认的 260"
         );
+    }
+
+    /// U-01：底部状态栏默认态只留「昵称 · 未读 N」；连接串只在顶栏（notice/demo 分支不动）。
+    #[test]
+    fn status_bar_default_text_is_nickname_and_unread_only() {
+        assert_eq!(status_bar_default_text(Some("阿岚"), 0), "阿岚 · 未读 0");
+        assert_eq!(status_bar_default_text(Some("阿岚"), 3), "阿岚 · 未读 3");
+        assert!(!status_bar_default_text(Some("阿岚"), 3).contains("已连接"));
+        assert_eq!(status_bar_default_text(None, 3), "未登录");
     }
 }

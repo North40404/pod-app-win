@@ -54,6 +54,15 @@ pub enum Event {
         /// 本次刷新覆盖的会话数。
         count: usize,
     },
+    /// 本地会话偏好变化（pin/mute setter 成功；先于 ConversationsChanged 发）。
+    ConversationPreferenceChanged {
+        /// 协议会话 id。
+        conversation_id: String,
+        /// 置顶 token；`None`=未置顶。
+        pinned_at: Option<i64>,
+        /// 免打扰标记。
+        muted: bool,
+    },
     /// 新消息（本地乐观落库或同步新增；`replay=true` 表示补发帧）。
     MessageAppended {
         /// 落库后的消息行。

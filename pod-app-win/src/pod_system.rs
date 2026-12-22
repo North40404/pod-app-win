@@ -5,17 +5,18 @@
 //! `listDeviceRequests` 快照（`DeviceRequestStatus`），生成一个普通的、只读的本地会话。
 //!
 //! - `PodSystemState`：设备请求通知（pending → approved/rejected/expired/…）+ 未读数；
-//!   `conversation_view()` 产出可并入普通会话列表的 [`Conversation`]（按 `sort_at_ms` 排序，
-//!   不置顶；`kind == ConversationKind::PodSystem`）；
+//!   `conversation_view()` 产出可并入普通会话列表的 [`Conversation`]（`pinned_at=None`；
+//!   仅作为 host 单行插入，不重排普通行；`kind == ConversationKind::PodSystem`）；
 //! - `DeviceRequestPopup`：全局「新设备请求」弹窗状态（请求 id；`None` = 关闭）；
-//! - `merge_conversation`：把合成会话按最后活动时间并入普通列表（不置顶；稳定）；
+//! - `merge_conversation`：H4 pinned-aware 单行插入——core 已按 pinned 排好；PodSystem 只在
+//!   unpinned 段按 `last_message_at DESC` 插入（相等普通行在前），永不置顶、不重排普通行；
 //! - 指纹核对 `verify_pending_fingerprint`：本地由 pending 公钥重算（与设置页同一口径）。
 //!
 //! # 边界（M4 §4.2）
 //! - 历史仅本次进程内存：重启后由 `TrustState.requests`（当前 pending）重建待批准卡片；
 //!   已批准/已拒绝的旧历史不持久化（本轮契约允许，记录于此）；本次运行内由
 //!   `Event::DeviceRequest(resolved)` / `DeviceRequestSettled` 更新并保留。
-//! - 不实现会话删除/隐藏（契约列为后续）；「Pod系统」与普通会话一样按时间排序、不置顶。
+//! - 不实现会话删除/隐藏（契约列为后续）；「Pod系统」**永不置顶**，只在 core pinned 段之后按时间插入。
 
 use pod_core::net::DeviceRequestStatus;
 use pod_core::protocol::frames::DeviceRequestEvent;
@@ -548,7 +549,11 @@ impl PodSystemState {
             avatar: "P".to_owned(),
             messages: self.messages(now_ms),
             kind: ConversationKind::PodSystem,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms,
+            pinned_at: None,
+            muted: false,
         }
     }
 
@@ -578,22 +583,35 @@ impl PodSystemState {
                 delivery: DeliveryState::Synced,
                 client_msg_id: None,
                 message_id: None,
+                reply_to_id: None,
+                reply_to_seq: None,
+                quote_preview: None,
             })
             .collect()
     }
 }
 
-/// 把「Pod系统」合成会话按最后活动时间并入普通会话列表（**不置顶**；稳定排序：
-/// `sort_at_ms` 更大的在前，等值排在已有会话之后）。
+/// H4：把「Pod系统」合成会话并入 **core 已按 pinned 排序** 的普通会话列表。
 ///
-/// 会先移除已有的 `PodSystem` 项；普通会话相对顺序保持不变（不重新排序）。
-pub fn merge_conversation(conversations: &mut Vec<Conversation>, pod: Conversation) {
+/// 唯一允许 host 做的排序逻辑（设计 §3.1）：先移除旧 PodSystem，再在
+/// **未置顶段**（首条 `pinned_at.is_none()` 起）中找第一条 `sort_at_ms < pod.sort_at_ms` 插入；
+/// 无则末尾。因此：PodSystem 永不置顶（即使活动时间最高也在 pinned 段之后）；未置顶普通行
+/// 仍保持 core 原顺序；`sort_at_ms` 相等的普通行在 PodSystem 前；普通行相对顺序绝不重排。
+///
+/// 调用方必须传入 core `conversations::list` 的权威顺序（hidden→pinned_at DESC→
+/// last_message_at DESC→id ASC），host 不做兜底排序。`pod.pinned_at` 强制按 None 处理。
+pub fn merge_conversation(conversations: &mut Vec<Conversation>, mut pod: Conversation) {
     conversations.retain(|conversation| conversation.kind != ConversationKind::PodSystem);
-    let index = conversations
+    pod.pinned_at = None;
+    let pinned_end = conversations
+        .iter()
+        .position(|conversation| conversation.pinned_at.is_none())
+        .unwrap_or(conversations.len());
+    let insert_at = conversations[pinned_end..]
         .iter()
         .position(|conversation| conversation.sort_at_ms < pod.sort_at_ms)
-        .unwrap_or(conversations.len());
-    conversations.insert(index, pod);
+        .map_or(conversations.len(), |offset| pinned_end + offset);
+    conversations.insert(insert_at, pod);
 }
 
 /// 设备公钥指纹本地重算结果 + 是否与服务端声明一致（与设置页同一口径）。
@@ -609,17 +627,6 @@ pub fn verify_pending_fingerprint(new_device_pubkey: &str, claimed: &str) -> (St
         }
         Err(_) => (claimed.to_owned(), false),
     }
-}
-
-/// 新设备请求托盘通知正文（纯文本；不含 token/私钥）。
-#[must_use]
-pub fn notification_body(notice: &PodSystemNotice) -> String {
-    let mut parts = vec![format!("新设备请求：{}", notice.device_label())];
-    if !notice.roles.is_empty() {
-        parts.push(format!("角色 {}", notice.roles_label()));
-    }
-    parts.push(format!("指纹 {}", notice.fingerprint));
-    parts.join(" · ")
 }
 
 /// resolved 事件/本地 settle 的线上状态 → 终态（`pending` 等异常值归 `Ended`）。
@@ -749,9 +756,6 @@ mod tests {
         let text = notice.message_text(2_100);
         assert!(text.contains("指纹：0123456789abcdef"), "{text}");
         assert!(!text.contains("验证码"), "不得再显示入网验证码：{text}");
-        let body = notification_body(notice);
-        assert!(body.contains("指纹 0123456789abcdef"), "{body}");
-        assert!(!body.contains("验证码"), "托盘通知不得带验证码：{body}");
     }
 
     #[test]
@@ -864,6 +868,7 @@ mod tests {
         let empty = state.conversation_view(1_000);
         assert_eq!(empty.title, "Pod系统");
         assert_eq!(empty.kind, ConversationKind::PodSystem);
+        assert!(empty.pinned_at.is_none(), "PodSystem 永不置顶");
         assert_eq!(empty.sort_at_ms, 0);
         assert_eq!(empty.unread, 0);
         assert!(empty.messages.is_empty());
@@ -874,6 +879,7 @@ mod tests {
         assert_eq!(view.id, POD_SYSTEM_VIEW_ID);
         assert_eq!(view.title, "Pod系统");
         assert_eq!(view.kind, ConversationKind::PodSystem);
+        assert!(view.pinned_at.is_none(), "PodSystem pinned_at 恒 None");
         assert_eq!(view.sort_at_ms, 1_000, "按服务端时间排序（不是强制置顶）");
         assert_eq!(view.unread, 1);
         assert!(view.last_message.contains("待批准"));
@@ -896,7 +902,11 @@ mod tests {
             avatar: "A".to_owned(),
             messages: Vec::new(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms,
+            pinned_at: None,
+            muted: false,
         }
     }
 
@@ -943,5 +953,132 @@ mod tests {
         let (shown, matches) = verify_pending_fingerprint(&pubkey, "0000000000000000");
         assert_eq!(shown, fingerprint);
         assert!(!matches);
+    }
+
+    fn pinned_conversation(id: u64, title: &str, sort_at_ms: i64, pinned_at: i64) -> Conversation {
+        let mut c = conversation(id, title, sort_at_ms);
+        c.pinned_at = Some(pinned_at);
+        c
+    }
+
+    fn pod_row(sort_at_ms: i64) -> Conversation {
+        let mut c = conversation(9_999, "Pod系统", sort_at_ms);
+        c.kind = ConversationKind::PodSystem;
+        c.pinned_at = None;
+        c
+    }
+
+    fn titles(conversations: &[Conversation]) -> Vec<&str> {
+        conversations.iter().map(|c| c.title.as_str()).collect()
+    }
+
+    /// H4 设计 §3.1 normative 单行插入（core 已 pinned 排好）：
+    /// PodSystem 永不越过 pinned 段；未置顶段按 lastMessageAt DESC 插入，相等时普通行在前。
+    #[test]
+    fn merge_conversation_pinned_aware_vectors_and_never_above_pinned() {
+        let core = || {
+            vec![
+                pinned_conversation(10, "p", 1_000, 50),
+                conversation(1, "c1", 500),
+                conversation(2, "c2", 300),
+            ]
+        };
+        // 按 §3.1 伪代码（第一条 last<system 之前）：800 在 c1 前，400 在 c1 后 c2 前。
+        let mut list = core();
+        merge_conversation(&mut list, pod_row(800));
+        assert_eq!(titles(&list), vec!["p", "Pod系统", "c1", "c2"]);
+        assert_eq!(list[1].pinned_at, None);
+        // system 2000（全场最大）：仍在 p 之后，不越过 pinned。
+        let mut list = core();
+        merge_conversation(&mut list, pod_row(2_000));
+        assert_eq!(titles(&list), vec!["p", "Pod系统", "c1", "c2"]);
+
+        // system 400：在未置顶段 c1(500) 与 c2(300) 之间。
+        let mut list = core();
+        merge_conversation(&mut list, pod_row(400));
+        assert_eq!(titles(&list), vec!["p", "c1", "Pod系统", "c2"]);
+
+        // system 300 与 c2 相等：普通行在前（系统排后）。
+        let mut list = core();
+        merge_conversation(&mut list, pod_row(300));
+        assert_eq!(titles(&list), vec!["p", "c1", "c2", "Pod系统"]);
+
+        // system 0：无活动垫底（与无消息普通行同为 0 时普通行在前）。
+        let mut list = core();
+        merge_conversation(&mut list, pod_row(0));
+        assert_eq!(titles(&list), vec!["p", "c1", "c2", "Pod系统"]);
+        let mut list = core();
+        list.push(conversation(3, "c0", 0));
+        merge_conversation(&mut list, pod_row(0));
+        assert_eq!(titles(&list), vec!["p", "c1", "c2", "c0", "Pod系统"]);
+    }
+
+    #[test]
+    fn merge_conversation_all_pinned_or_no_pinned_and_idempotent_does_not_reorder_ordinary() {
+        // 全 pinned → PodSystem 只能在所有 pinned 之后。
+        let mut list = vec![
+            pinned_conversation(20, "p2", 100, 200),
+            pinned_conversation(10, "p1", 500, 100),
+        ];
+        merge_conversation(&mut list, pod_row(9_999));
+        assert_eq!(titles(&list), vec!["p2", "p1", "Pod系统"]);
+        assert_eq!(list[2].pinned_at, None);
+
+        // 无 pinned → pinned_end=0，退化为旧的时间插入；不重排普通行（即使输入不是时间序）。
+        let mut list = vec![
+            conversation(1, "c1", 5_000),
+            conversation(2, "c2", 1_000),
+            conversation(3, "c3", 3_000),
+        ];
+        merge_conversation(&mut list, pod_row(2_000));
+        // 输入故意非时间序：仍只在第一条 last<2000 的 c2 前插入一次，不排序普通行。
+        assert_eq!(titles(&list), vec!["c1", "Pod系统", "c2", "c3"]);
+        assert_eq!(
+            list.iter()
+                .filter(|c| c.kind != ConversationKind::PodSystem)
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1", "c2", "c3"],
+            "host 不兜底重排普通行（输入顺序即 core 权威顺序）"
+        );
+
+        // 重复 merge：先移除旧 PodSystem 再插入，幂等；不重复、普通行相对顺序仍不变。
+        merge_conversation(&mut list, pod_row(2_500));
+        let before = titles(&list)
+            .into_iter()
+            .filter(|t| *t != "Pod系统")
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        merge_conversation(&mut list, pod_row(2_500));
+        assert_eq!(titles(&list), vec!["c1", "Pod系统", "c2", "c3"]);
+        assert_eq!(
+            titles(&list)
+                .into_iter()
+                .filter(|t| *t != "Pod系统")
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            before,
+            "重复 merge 不改任何普通行顺序"
+        );
+        assert_eq!(
+            list.iter()
+                .filter(|c| c.kind == ConversationKind::PodSystem)
+                .count(),
+            1
+        );
+
+        // 防御：传入意外带 pinned_at 的 PodSystem，merge 仍强制不置顶。
+        let mut list = vec![
+            pinned_conversation(10, "p", 100, 99),
+            conversation(1, "c1", 50),
+        ];
+        let mut bad_pod = pod_row(9_999);
+        bad_pod.pinned_at = Some(999);
+        merge_conversation(&mut list, bad_pod);
+        assert_eq!(titles(&list), vec!["p", "Pod系统", "c1"]);
+        assert_eq!(
+            list[1].pinned_at, None,
+            "PodSystem pinned_at 强制归一为 None"
+        );
     }
 }

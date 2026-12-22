@@ -20,7 +20,7 @@ use crate::net::{
     AccountProfile, DeviceInfo, DeviceRequestStatus, HttpResponse, HttpTransport, MemoryTransport,
     SessionInfo,
 };
-use crate::protocol::errors::ErrorDetails;
+use crate::protocol::errors::{ErrorDetails, codes};
 use crate::protocol::frames::{ClosedReason, DeviceRequestEvent, StateReason, TypingState};
 use crate::protocol::types::{
     AttachmentKind, ConversationMember, ConversationType, MemberKind, MemberRef, MemberRole,
@@ -41,10 +41,11 @@ use super::convert::{
 };
 use super::dto::{
     FfiAccountInfo, FfiAgentSummary, FfiAttachmentInfo, FfiAttachmentProgress, FfiAuthSession,
-    FfiBackfillResult, FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo, FfiEvent,
-    FfiLoginResult, FfiMemberRef, FfiMessage, FfiMessagePage, FfiMessageSender, FfiMoment,
-    FfiMomentAuthor, FfiMomentPage, FfiNewDeviceEnrollment, FfiPendingRequest, FfiSessionState,
-    FfiStoredIdentity, FfiSyncPhase,
+    FfiBackfillResult, FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo, FfiDownloadClass,
+    FfiDownloadOrigin, FfiEvent, FfiGroupSettings, FfiGroupSettingsPatch, FfiLoginResult,
+    FfiMemberRef, FfiMessage, FfiMessagePage, FfiMessageSender, FfiMoment, FfiMomentAuthor,
+    FfiMomentPage, FfiNewDeviceEnrollment, FfiPendingRequest, FfiSessionState, FfiStoredIdentity,
+    FfiSyncPhase,
 };
 use super::error::{FfiError, FfiLocalErrorKind};
 use super::export::{
@@ -293,12 +294,12 @@ fn config_conversion_can_override_server_url() {
 }
 
 #[test]
-fn abi_info_reports_interface_version_9() {
+fn abi_info_reports_interface_version_19() {
     let info = abi_info(FFI_INTERFACE_VERSION);
     assert_eq!(info.core_version, crate::VERSION);
     assert_eq!(info.protocol_version, 4);
-    assert_eq!(info.interface_version, 9);
-    assert_eq!(FFI_INTERFACE_VERSION, 9);
+    assert_eq!(info.interface_version, 19);
+    assert_eq!(FFI_INTERFACE_VERSION, 19);
     assert_eq!(ffi_abi_info(), info);
 }
 
@@ -542,6 +543,7 @@ fn sample_row() -> MessageRow {
             name: Some("助手".to_owned()),
         }],
         reply_to_id: Some("m0".to_owned()),
+        reply_to_seq: Some(9),
         state: MessageState::Synced,
         is_mine: true,
         created_at: 1_700_000_000_001,
@@ -578,6 +580,7 @@ fn sample_message() -> FfiMessage {
             name: Some("助手".to_owned()),
         }],
         reply_to_id: Some("m0".to_owned()),
+        reply_to_seq: Some(9),
     }
 }
 
@@ -663,7 +666,9 @@ fn conversation_summary_uses_read_seq_and_normalizes_avatar() {
                 role: "owner".to_owned(),
                 display_name: "我".to_owned(),
                 avatar: None,
+                joined_at: 5,
             }],
+            settings: None,
         }
     );
 }
@@ -1208,7 +1213,7 @@ fn ffi_core_start_with_stores_configures_nonempty_url_and_configure_server() {
 // M4 §2.2：download_attachment_to_path 锁外 I/O / 代次收口 / 阻塞不堵事件泵
 // ---------------------------------------------------------------------------
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender as MpscSender};
 use std::time::Instant;
 
@@ -2481,6 +2486,57 @@ fn ffi_hide_unhide_filters_conversations_and_including_hidden_returns_all() {
 }
 
 #[test]
+fn ffi_conversations_follow_core_pinned_order_and_hidden_partition() {
+    let (core, dir) = local_ffi_core("pinnedorder");
+    {
+        let mut guard = core.test_lock();
+        seed_ffi_conversation(&mut guard, "c1");
+        seed_ffi_conversation(&mut guard, "c2");
+        seed_ffi_conversation(&mut guard, "c3");
+        seed_ffi_conversation(&mut guard, "c4");
+        // All last_message_at are 0: pinned_at DESC first (c3, c1), then id ASC (c2, c4).
+        guard
+            .test_set_conversation_pinned("c1", Some(100))
+            .expect("pin c1");
+        guard
+            .test_set_conversation_pinned("c3", Some(300))
+            .expect("pin c3");
+    }
+    let _ = core.poll_events(64);
+
+    let visible = core.conversations(10).expect("conversations");
+    assert_eq!(
+        ffi_conversation_ids(&visible),
+        vec!["c3", "c1", "c2", "c4"],
+        "FFI conversations must use core pinned canonical order"
+    );
+    assert_eq!(visible[0].pinned_at, Some(300));
+    assert_eq!(visible[1].pinned_at, Some(100));
+    assert_eq!(visible[2].pinned_at, None);
+
+    core.hide_conversation("c1".to_owned(), 5_000)
+        .expect("hide pinned c1");
+    let visible = core.conversations(10).expect("conversations after hide");
+    assert_eq!(
+        ffi_conversation_ids(&visible),
+        vec!["c3", "c2", "c4"],
+        "hidden pinned rows must not leak into the visible FFI list"
+    );
+    let all = core
+        .conversations_including_hidden(10)
+        .expect("conversations including hidden");
+    assert_eq!(
+        ffi_conversation_ids(&all),
+        vec!["c3", "c2", "c4", "c1"],
+        "hidden partition follows the visible block regardless of pinned_at"
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ffi_clear_conversation_messages_returns_count_and_clears_preview_unread() {
     let (core, dir) = local_ffi_core("clearone");
     {
@@ -2658,6 +2714,7 @@ fn ffi_clear_all_conversation_messages_returns_count_and_clears_all_previews_unr
 
 /// 测试用流式传输：`progress(0, total)` → 每个 chunk 前等待一个 `gate` permit 再回调进度。
 struct StreamingAttachmentTransport {
+    calls: Arc<AtomicUsize>,
     chunks: Vec<Vec<u8>>,
     total: Option<u64>,
     gate: Arc<tokio::sync::Semaphore>,
@@ -2676,6 +2733,7 @@ fn streaming_attachment_transport(
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     (
         Arc::new(StreamingAttachmentTransport {
+            calls: Arc::new(AtomicUsize::new(0)),
             chunks,
             total,
             gate: Arc::clone(&gate),
@@ -2704,6 +2762,7 @@ impl HttpTransport for StreamingAttachmentTransport {
         progress: &'a (dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> crate::net::BoxFuture<'a, Result<HttpResponse, CoreError>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             progress(0, self.total);
             let _ = self.progress_tx.send(0);
             let mut received = 0_u64;
@@ -3177,5 +3236,2538 @@ fn ffi_attachment_download_wakes_wait_result_with_cancelled_when_core_is_dropped
     waiter.join().expect("wait_result thread panic");
     assert!(!dest.exists(), "runtime 丢弃下载 task 后不得提交目标文件");
     assert!(podpart_files(&dir).is_empty(), "不得残留 .podpart");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// interface 10：updateProfile（PATCH /auth/me；2026-12-19）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ffi_update_profile_patches_profile_and_keeps_cached_account_on_error() {
+    let dir = temp_test_dir("profileffi");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(1),
+        account_id: None,
+        device_id: None,
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+    }
+    let _ = core.poll_events(64);
+
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "account": {
+            "accountId": T_ACCOUNT,
+            "nickname": "FFI 新昵称",
+            "avatar": "data:image/png;base64,AAAA",
+            "createdAt": 1_766_580_000_000_i64,
+        }
+    }));
+    let info = core
+        .update_profile(
+            Some("FFI 新昵称".to_owned()),
+            Some("data:image/png;base64,AAAA".to_owned()),
+        )
+        .expect("updateProfile");
+    assert_eq!(
+        info,
+        FfiAccountInfo {
+            account_id: T_ACCOUNT.to_owned(),
+            nickname: "FFI 新昵称".to_owned(),
+            avatar: Some("data:image/png;base64,AAAA".to_owned()),
+        }
+    );
+    let request = transport.last_request().expect("update profile request");
+    assert_eq!(request.method, crate::net::HttpMethod::Patch);
+    assert_eq!(request.url, "https://pod.invalid/auth/me");
+    assert!(request.has_bearer_auth());
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+    assert_eq!(body["nickname"], "FFI 新昵称");
+    assert_eq!(body["avatar"], "data:image/png;base64,AAAA");
+
+    let cached = { core.test_lock().account_profile().cloned() };
+    assert_eq!(
+        cached.as_ref().map(|profile| profile.nickname.as_str()),
+        Some("FFI 新昵称"),
+        "FFI 成功后本地 AccountProfile 同步更新"
+    );
+    transport.respond_error(400, codes::INVALID_NICKNAME, "昵称不合法");
+    let error = core
+        .update_profile(Some("无效".to_owned()), None)
+        .expect_err("400");
+    assert!(matches!(
+        error,
+        FfiError::Protocol { status: 400, ref code, .. } if code == codes::INVALID_NICKNAME
+    ));
+    let after = { core.test_lock().account_profile().cloned() };
+    assert_eq!(
+        after, cached,
+        "失败的 updateProfile 不得改本地 AccountProfile"
+    );
+
+    // 空 patch 在本地 400 invalid_request（不联网）。
+    let before_count = transport.request_count();
+    let error = core.update_profile(None, None).expect_err("empty patch");
+    assert!(matches!(
+        error,
+        FfiError::Protocol { status: 400, ref code, .. } if code == "invalid_request"
+    ));
+    assert_eq!(transport.request_count(), before_count);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// interface 11：updateAgent 头像参数（PATCH /agents/{id}；2026-12-19）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ffi_update_agent_sends_avatar_and_returns_summary_avatar() {
+    let dir = temp_test_dir("agentavatarffi");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(1),
+        account_id: None,
+        device_id: None,
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+    }
+    let _ = core.poll_events(64);
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "agent": {
+            "agentId": "a1",
+            "ownerAccountId": T_ACCOUNT,
+            "name": "旧助手",
+            "avatar": "data:image/png;base64,AAAA",
+            "visibility": "private",
+            "createdAt": 1_766_580_000_000_i64,
+            "deletedAt": null,
+            "online": false,
+            "attachment": null
+        }
+    }));
+    let summary = core
+        .update_agent(
+            "a1".to_owned(),
+            None,
+            Some("data:image/png;base64,AAAA".to_owned()),
+            None,
+        )
+        .expect("updateAgent avatar");
+    assert_eq!(summary.agent_id, "a1");
+    assert_eq!(
+        summary.avatar.as_deref(),
+        Some("data:image/png;base64,AAAA")
+    );
+    let request = transport.last_request().expect("agent avatar request");
+    assert_eq!(request.method, crate::net::HttpMethod::Patch);
+    assert_eq!(request.url, "https://pod.invalid/agents/a1");
+    assert!(request.has_bearer_auth());
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_deref().expect("body")).expect("json");
+    assert_eq!(body["avatar"], "data:image/png;base64,AAAA");
+    assert!(body.get("name").is_none(), "avatar-only 不带 name");
+    assert!(
+        body.get("visibility").is_none(),
+        "avatar-only 不带 visibility"
+    );
+
+    // 服务端 invalid_avatar 原样透传 FfiError.Protocol；不新增本地校验。
+    transport.respond_error(400, codes::INVALID_AVATAR, "头像格式不正确");
+    let error = core
+        .update_agent("a1".to_owned(), None, Some("x".repeat(65536)), None)
+        .expect_err("invalid avatar");
+    assert!(matches!(
+        error,
+        FfiError::Protocol { status: 400, ref code, .. } if code == codes::INVALID_AVATAR
+    ));
+
+    // 三项都 None：本地 invalid_request，不联网。
+    let before = transport.request_count();
+    let error = core
+        .update_agent("a1".to_owned(), None, None, None)
+        .expect_err("empty patch");
+    assert!(matches!(
+        error,
+        FfiError::Protocol { status: 400, ref code, .. } if code == "invalid_request"
+    ));
+    assert_eq!(transport.request_count(), before);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// interface 12：同步窗口 / warm-start 的 FFI 导出（task-4；2026-12-19）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ffi_sync_window_exports_pending_warm_start_and_older_history_outcomes() {
+    let dir = temp_test_dir("windowffi");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(1),
+        account_id: Some(T_ACCOUNT.to_owned()),
+        device_id: Some("d1".to_owned()),
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+        let sync: crate::net::SyncResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "rev": 77,
+            "doc": {
+                "rev": 77,
+                "conversations": [{
+                    "conversationId": "c1",
+                    "type": "dm_agent",
+                    "title": "sync window",
+                    "lastSeq": 1000,
+                    "updatedAt": 1_766_580_000_000_i64,
+                    "members": []
+                }],
+                "cursors": [{"conversationId": "c1", "readSeq": 1000}]
+            }
+        }))
+        .expect("sync response json");
+        guard
+            .finish_refresh_sync(0, Ok(sync))
+            .expect("fresh full sync seeds warm_pending");
+        let _ = guard.drain_events();
+    }
+
+    let pending = core.pending_warm_starts().expect("pendingWarmStarts");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].conversation_id, "c1");
+    assert_eq!(pending[0].target_seq, 1000);
+    assert_eq!(pending[0].generation, 1);
+    assert_eq!(pending[0].server_retained_from_seq, None);
+    assert_eq!(pending[0].remote_has_more, None, "-1 哨兵 → None");
+    assert!(pending[0].updated_at > 0);
+
+    let message = |id: &str, seq: i64| {
+        serde_json::json!({
+            "messageId": id,
+            "conversationId": "c1",
+            "seq": seq,
+            "sender": {"kind": "agent", "id": "a2"},
+            "text": format!("w |{seq}"),
+            "at": 1_766_580_000_000_i64 + seq,
+            "attachments": [],
+            "mentions": []
+        })
+    };
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "conversationId": "c1",
+        "messages": [message("m999", 999), message("m1000", 1000)],
+        "hasMore": true,
+        "lastSeq": 1000,
+        "retainedFromSeq": 1
+    }));
+    let warm = core
+        .warm_start_conversation("c1".to_owned())
+        .expect("warmStartConversation");
+    assert_eq!(warm.conversation_id, "c1");
+    assert_eq!(warm.fetched, 2);
+    assert_eq!(warm.applied, 2);
+    assert_eq!(warm.head_seq, Some(999));
+    assert_eq!(warm.last_seq, 1000);
+    assert_eq!(warm.recv_seq, 1000);
+    assert_eq!(warm.synced_seq, 1000);
+    assert_eq!(warm.local_floor_seq, 998);
+    assert!(!warm.stale);
+    assert!(
+        core.pending_warm_starts()
+            .expect("pending after warm")
+            .is_empty()
+    );
+    let warm_request = transport.last_request().expect("warm request");
+    assert!(warm_request.url.contains("/conversations/c1/messages?"));
+    assert!(warm_request.url.contains("limit=200"));
+
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "conversationId": "c1",
+        "messages": [message("m997", 997), message("m998", 998)],
+        "hasMore": true,
+        "lastSeq": 1000,
+        "retainedFromSeq": 1
+    }));
+    let older = core
+        .load_older_messages("c1".to_owned(), 999, 2)
+        .expect("loadOlderMessages");
+    assert_eq!(older.conversation_id, "c1");
+    assert_eq!(older.fetched, 2);
+    assert_eq!(older.applied, 2);
+    assert_eq!(older.head_seq, Some(997));
+    assert_eq!(older.tail_seq, Some(998));
+    assert_eq!(older.local_floor_seq, 996);
+    assert!(older.server_has_more);
+    assert_eq!(older.retained_from_seq, Some(1));
+    let older_request = transport.last_request().expect("older request");
+    assert!(older_request.url.contains("beforeSeq=999"));
+    assert!(older_request.url.contains("limit=2"));
+
+    // 已不是 warm_pending：warmStartConversation 必须 Err，不能重复写。
+    let err = core
+        .warm_start_conversation("c1".to_owned())
+        .expect_err("not warm pending");
+    assert!(matches!(err, FfiError::NotReady { .. }));
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_pending_warm_maps_remote_tristate_and_retention_fields() {
+    let row = crate::db::WindowStateRow {
+        conversation_id: "c1".to_owned(),
+        state: 1,
+        target_seq: 1000,
+        generation: 7,
+        server_retained_from_seq: 0,
+        remote_has_more: -1,
+        updated_at: 123,
+    };
+    let unknown = super::dto::FfiPendingWarm::from(row.clone());
+    assert_eq!(
+        unknown.server_retained_from_seq, None,
+        "0 是未知，不伪装成下界"
+    );
+    assert_eq!(unknown.remote_has_more, None, "-1 哨兵是未知");
+    let mut known = row;
+    known.server_retained_from_seq = 901;
+    known.remote_has_more = 1;
+    let mapped = super::dto::FfiPendingWarm::from(known.clone());
+    assert_eq!(mapped.server_retained_from_seq, Some(901));
+    assert_eq!(mapped.remote_has_more, Some(true));
+    known.remote_has_more = 0;
+    assert_eq!(
+        super::dto::FfiPendingWarm::from(known).remote_has_more,
+        Some(false)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// interface 13：群聊一期 FFI 导出（task-19；2026-12-20）
+// ---------------------------------------------------------------------------
+
+const FFI_GROUP_TIME: i64 = 1_766_580_000_000;
+
+fn ffi_group_settings_json(
+    user_invite_policy: &str,
+    agent_invite_enabled: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "userInvitePolicy": user_invite_policy,
+        "agentInviteEnabled": agent_invite_enabled,
+        "maxMembers": 50
+    })
+}
+
+fn ffi_group_members_json(agent_ids: &[&str]) -> Vec<serde_json::Value> {
+    let mut members = vec![serde_json::json!({
+        "kind": "account",
+        "id": T_ACCOUNT,
+        "role": "owner",
+        "displayName": "阿岚",
+        "avatar": "",
+        "joinedAt": FFI_GROUP_TIME
+    })];
+    for agent_id in agent_ids {
+        members.push(serde_json::json!({
+            "kind": "agent",
+            "id": agent_id,
+            "role": "member",
+            "displayName": format!("助手{agent_id}"),
+            "avatar": "",
+            "joinedAt": FFI_GROUP_TIME + 1
+        }));
+    }
+    members
+}
+
+fn ffi_group_response(
+    title: &str,
+    agent_ids: &[&str],
+    settings: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "group": {
+            "conversationId": "g1",
+            "type": "group",
+            "title": title,
+            "avatar": "",
+            "members": ffi_group_members_json(agent_ids),
+            "createdAt": FFI_GROUP_TIME,
+            "updatedAt": FFI_GROUP_TIME + 100,
+            "lastSeq": 0,
+            "unread": 0,
+            "readSeq": 0,
+            "settings": settings
+        }
+    })
+}
+
+fn ffi_group_body(request: &crate::net::HttpRequest) -> serde_json::Value {
+    serde_json::from_slice(request.body.as_deref().expect("group request body")).expect("json")
+}
+
+#[test]
+fn ffi_group_admin_flow_exports_settings_joined_at_and_six_endpoints() {
+    let dir = temp_test_dir("groupffi");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(1),
+        account_id: Some(T_ACCOUNT.to_owned()),
+        device_id: Some("d1".to_owned()),
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+    }
+    let _ = core.poll_events(64);
+    let default_settings = ffi_group_settings_json("owner_only", true);
+
+    // 1) createGroup: POST /groups，settings patch 不含 maxMembers；返回群 settings+joinedAt。
+    transport.respond_ok(ffi_group_response(
+        "三人小组",
+        &["a13", "a14"],
+        &default_settings,
+    ));
+    let created = core
+        .create_group(
+            "三人小组".to_owned(),
+            vec!["a13".to_owned(), "a14".to_owned()],
+            Some(FfiGroupSettingsPatch {
+                user_invite_policy: Some("owner_only".to_owned()),
+                agent_invite_enabled: Some(true),
+            }),
+        )
+        .expect("createGroup");
+    assert_eq!(created.conversation_id, "g1");
+    assert_eq!(created.conversation_type, "group");
+    assert_eq!(created.title, "三人小组");
+    assert_eq!(
+        created.settings,
+        Some(FfiGroupSettings {
+            user_invite_policy: "owner_only".to_owned(),
+            agent_invite_enabled: true,
+            max_members: 50,
+        })
+    );
+    assert_eq!(created.members.len(), 3);
+    assert_eq!(created.members[0].joined_at, FFI_GROUP_TIME);
+    assert_eq!(created.members[1].joined_at, FFI_GROUP_TIME + 1);
+    let request = transport.last_request().expect("create request");
+    assert_eq!(request.method, crate::net::HttpMethod::Post);
+    assert_eq!(request.url, "https://pod.invalid/groups");
+    let body = ffi_group_body(&request);
+    assert_eq!(body["name"], "三人小组");
+    assert_eq!(body["agentIds"], serde_json::json!(["a13", "a14"]));
+    assert_eq!(body["settings"]["userInvitePolicy"], "owner_only");
+    assert_eq!(body["settings"]["agentInviteEnabled"], true);
+    assert!(
+        body["settings"].get("maxMembers").is_none(),
+        "create 不得带 maxMembers"
+    );
+    let events = core.poll_events(64);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, FfiEvent::ConversationsChanged { .. }))
+    );
+
+    // 2) renameGroup: PATCH /groups/g1。
+    transport.respond_ok(ffi_group_response(
+        "新群名",
+        &["a13", "a14"],
+        &default_settings,
+    ));
+    let renamed = core
+        .rename_group("g1".to_owned(), "新群名".to_owned())
+        .expect("renameGroup");
+    assert_eq!(renamed.title, "新群名");
+    assert_eq!(renamed.settings, created.settings);
+    let request = transport.last_request().expect("rename request");
+    assert_eq!(request.method, crate::net::HttpMethod::Patch);
+    assert_eq!(request.url, "https://pod.invalid/groups/g1");
+    assert_eq!(
+        ffi_group_body(&request),
+        serde_json::json!({"name": "新群名"})
+    );
+    let _ = core.poll_events(64);
+
+    // 3) updateGroupSettings: PATCH /groups/g1/settings，返回三字段快照并写本地。
+    let all_members = ffi_group_settings_json("all_members", false);
+    transport.respond_ok(serde_json::json!({"ok": true, "settings": all_members}));
+    let settings = core
+        .update_group_settings(
+            "g1".to_owned(),
+            FfiGroupSettingsPatch {
+                user_invite_policy: Some("all_members".to_owned()),
+                agent_invite_enabled: Some(false),
+            },
+        )
+        .expect("updateGroupSettings");
+    assert_eq!(settings.user_invite_policy, "all_members");
+    assert!(!settings.agent_invite_enabled);
+    assert_eq!(settings.max_members, 50);
+    let request = transport.last_request().expect("settings request");
+    assert_eq!(request.method, crate::net::HttpMethod::Patch);
+    assert_eq!(request.url, "https://pod.invalid/groups/g1/settings");
+    assert_eq!(
+        ffi_group_body(&request),
+        serde_json::json!({"userInvitePolicy": "all_members", "agentInviteEnabled": false})
+    );
+    let listed = core
+        .conversations(20)
+        .expect("conversations after settings");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].settings,
+        Some(FfiGroupSettings {
+            user_invite_policy: "all_members".to_owned(),
+            agent_invite_enabled: false,
+            max_members: 50,
+        }),
+        "settings 必须来自本地 Conversation.settings 单一来源"
+    );
+    let _ = core.poll_events(64);
+
+    // 4) addGroupAgent: POST /groups/g1/members。
+    transport.respond_ok(ffi_group_response(
+        "新群名",
+        &["a13", "a14", "a15"],
+        &all_members,
+    ));
+    let added = core
+        .add_group_agent("g1".to_owned(), "a15".to_owned())
+        .expect("addGroupAgent");
+    assert_eq!(added.members.len(), 4);
+    assert_eq!(added.members[3].id, "a15");
+    assert_eq!(added.members[3].joined_at, FFI_GROUP_TIME + 1);
+    let request = transport.last_request().expect("add member request");
+    assert_eq!(request.method, crate::net::HttpMethod::Post);
+    assert_eq!(request.url, "https://pod.invalid/groups/g1/members");
+    assert_eq!(
+        ffi_group_body(&request),
+        serde_json::json!({"agentId": "a15"})
+    );
+    let _ = core.poll_events(64);
+
+    // 5) removeGroupMember: DELETE /groups/g1/members/agent/a15（无 body）。
+    transport.respond_ok(ffi_group_response("新群名", &["a13", "a14"], &all_members));
+    let removed = core
+        .remove_group_member("g1".to_owned(), "agent".to_owned(), "a15".to_owned())
+        .expect("removeGroupMember");
+    assert_eq!(removed.members.len(), 3);
+    assert!(removed.members.iter().all(|member| member.id != "a15"));
+    let request = transport.last_request().expect("remove member request");
+    assert_eq!(request.method, crate::net::HttpMethod::Delete);
+    assert_eq!(
+        request.url,
+        "https://pod.invalid/groups/g1/members/agent/a15"
+    );
+    assert!(request.body.is_none(), "DELETE 成员无 body");
+    let _ = core.poll_events(64);
+
+    // 6) dissolveGroup: POST /groups/g1/dissolve（无 body）→ 本地可见列表移除。
+    transport.respond_ok(serde_json::json!({"ok": true}));
+    core.dissolve_group("g1".to_owned()).expect("dissolveGroup");
+    let request = transport.last_request().expect("dissolve request");
+    assert_eq!(request.method, crate::net::HttpMethod::Post);
+    assert_eq!(request.url, "https://pod.invalid/groups/g1/dissolve");
+    assert!(request.body.is_none(), "dissolve 无 body");
+    assert!(
+        core.conversations(20)
+            .expect("conversations after dissolve")
+            .is_empty()
+    );
+    let events = core.poll_events(64);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, FfiEvent::ConversationsChanged { .. }))
+    );
+    assert_eq!(transport.pending_responses(), 0, "mock 响应全部消费");
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_group_settings_are_projected_only_for_group_and_members_keep_joined_at() {
+    let mut conversation = sample_conversation();
+    conversation.conversation_type = ConversationType::Group;
+    conversation.settings = serde_json::json!({
+        "userInvitePolicy": "all_members",
+        "agentInviteEnabled": true,
+        "maxMembers": 50
+    });
+    conversation.members[0].joined_at = 1_234;
+    let mapped = conversation_to_ffi(&conversation, 0);
+    assert_eq!(
+        mapped.settings,
+        Some(FfiGroupSettings {
+            user_invite_policy: "all_members".to_owned(),
+            agent_invite_enabled: true,
+            max_members: 50,
+        })
+    );
+    assert_eq!(mapped.members[0].joined_at, 1_234);
+
+    // 非 group：即使 settings_json 残留 group 形状也不投影（单一来源 + 仅 group Some）。
+    let mut dm_with_stale_settings = sample_conversation();
+    dm_with_stale_settings.settings = conversation.settings.clone();
+    assert_eq!(
+        conversation_to_ffi(&dm_with_stale_settings, 0).settings,
+        None
+    );
+
+    // group 的 settings 为 null/非对象（异常旧数据）→ None，不 panic、不造默认快照。
+    let mut broken_group = conversation;
+    broken_group.settings = serde_json::Value::Null;
+    assert_eq!(conversation_to_ffi(&broken_group, 0).settings, None);
+}
+
+// ---------------------------------------------------------------------------
+// task-51：FFI draft 计数泄漏回归（ready→send 失败→释放名额→重试成功）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attachment_send_failure_releases_draft_slots_but_keeps_failed_row_retryable() {
+    let dir = temp_test_dir("task51draft");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(2),
+        account_id: None,
+        device_id: None,
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+        let mut upsert = ConversationUpsert::new("c1", ConversationType::DmAgent);
+        upsert.title = "task51".to_owned();
+        guard.upsert_conversation(&upsert).expect("upsert c1");
+    }
+    let _ = core.poll_events(64);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |delta| delta.as_nanos());
+    let path = std::env::temp_dir().join(format!("pod-ffi-task51-{nanos}.bin"));
+    std::fs::write(&path, b"hello world!").unwrap();
+    let now = crate::db::now_ms();
+    for i in 0..10u64 {
+        transport.respond_ok(serde_json::json!({
+            "ok": true,
+            "file": {
+                "id": format!("{:032x}", 100 + i),
+                "name": format!("f{i}.pdf"),
+                "size": 12,
+                "mime": "application/pdf",
+                "status": "pending",
+                "createdAt": now,
+                "expiresAt": now + 3_600_000_i64
+            },
+            "usage": {"usedBytes": 100, "quotaBytes": 100000, "fileCount": 1}
+        }));
+    }
+    let requests: Vec<super::dto::FfiAttachmentUploadRequest> = (0..10u64)
+        .map(|i| super::dto::FfiAttachmentUploadRequest {
+            conversation_id: "c1".to_owned(),
+            source_path: path.to_string_lossy().into_owned(),
+            display_name: format!("f{i}.pdf"),
+            declared_size: Some(12),
+        })
+        .collect();
+    let views = core.start_attachment_uploads(requests).expect("start 10");
+    let ids: Vec<u64> = views.iter().map(|view| view.upload_id).collect();
+    assert_eq!(ids.len(), 10);
+
+    let mut ready: std::collections::HashMap<u64, FfiAttachmentInfo> =
+        std::collections::HashMap::new();
+    let started = std::time::Instant::now();
+    while ready.len() < 10 && started.elapsed() < Duration::from_secs(5) {
+        for event in core.poll_events(500) {
+            if let FfiEvent::AttachmentUploadUpdated { upload } = event
+                && upload.state == "ready"
+                && ids.contains(&upload.upload_id)
+            {
+                ready.insert(
+                    upload.upload_id,
+                    upload.attachment.expect("ready attachment"),
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ready.len(), 10, "10 uploads must become ready");
+    let attachments: Vec<FfiAttachmentInfo> = ids
+        .iter()
+        .map(|id| ready.get(id).expect("ready attachment").clone())
+        .collect();
+
+    // 10 Ready → 发送失败（503）：本地乐观行应已提交，草稿名额应在 prepare 后释放。
+    transport.respond_error(503, "service_unavailable", "temporary");
+    let err = core
+        .send_text_with_attachments(
+            "c1".to_owned(),
+            "attached".to_owned(),
+            "task51-cid".to_owned(),
+            None,
+            attachments.clone(),
+        )
+        .expect_err("send must fail 503");
+    assert!(
+        matches!(err, FfiError::Protocol { status: 503, .. }),
+        "err={err:?}"
+    );
+
+    // 失败发送不要 DELETE pending，失败消息仍存在本地（用 refs 重试）。
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|request| request.method != crate::net::HttpMethod::Delete),
+        "send failure must not DELETE pending attachment"
+    );
+    let failed_page = core.messages_latest("c1".to_owned(), 10).expect("latest");
+    assert_eq!(failed_page.messages.len(), 1);
+    assert_eq!(failed_page.messages[0].state, "failed");
+    assert_eq!(failed_page.messages[0].attachments.len(), 10);
+
+    // 失败后仍能 add 1（旧 10 已不占 per-conv ≤10）——这就是 reviewer 的确定性回归。
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "file": {
+            "id": "cccccccccccccccccccccccccccccccc",
+            "name": "extra.pdf",
+            "size": 12,
+            "mime": "application/pdf",
+            "status": "pending",
+            "createdAt": now,
+            "expiresAt": now + 3_600_000_i64
+        },
+        "usage": {"usedBytes": 200, "quotaBytes": 100000, "fileCount": 2}
+    }));
+    let extra = core
+        .start_attachment_uploads(vec![super::dto::FfiAttachmentUploadRequest {
+            conversation_id: "c1".to_owned(),
+            source_path: path.to_string_lossy().into_owned(),
+            display_name: "extra.pdf".to_owned(),
+            declared_size: Some(12),
+        }])
+        .expect("after failed send, one more draft must fit");
+    assert_eq!(extra.len(), 1);
+    // 等 extra upload 先吃掉它自己的响应，避免与下面 retry send 的 mock 响应竞争队列。
+    let extra_id = extra[0].upload_id;
+    let extra_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut extra_ready = false;
+    while !extra_ready && std::time::Instant::now() < extra_deadline {
+        for event in core.poll_events(500) {
+            if let FfiEvent::AttachmentUploadUpdated { upload } = event
+                && upload.upload_id == extra_id
+                && upload.state == "ready"
+            {
+                extra_ready = true;
+            }
+        }
+        if !extra_ready {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        extra_ready,
+        "extra upload should reach ready before retry response"
+    );
+
+    // 失败消息用同 clientMsgId 重试 → 成功；不重新上传旧附件（附件走本地 row refs）。
+    let wire_attachments: Vec<serde_json::Value> = attachments
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "kind": "chat", "id": a.file_id, "name": a.name, "size": a.size, "mime": a.mime
+            })
+        })
+        .collect();
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "message": {
+            "messageId": "m1",
+            "conversationId": "c1",
+            "seq": 1,
+            "sender": {"kind": "account", "id": T_ACCOUNT, "name": "阿岚"},
+            "text": "attached",
+            "at": now + 1,
+            "attachments": wire_attachments,
+            "mentions": []
+        }
+    }));
+    let sent = core
+        .send_text_with_attachments(
+            "c1".to_owned(),
+            "attached".to_owned(),
+            "task51-cid".to_owned(),
+            None,
+            attachments,
+        )
+        .expect("same clientMsgId retry should success");
+    assert_eq!(sent.state, "synced");
+    assert_eq!(sent.seq, 1);
+    let page = core.messages_latest("c1".to_owned(), 10).expect("latest");
+    assert_eq!(
+        page.messages.len(),
+        1,
+        "retry must not insert duplicate row"
+    );
+    assert_eq!(page.messages[0].state, "synced");
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    std::fs::remove_file(&path).ok();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// task-61：FFI 15 attachment cleanup preview / cleanup DTO 映射 + strict scope
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ffi15_attachment_cleanup_preview_and_cleanup_map_dto_and_usage_cache() {
+    let dir = temp_test_dir("task61cleanup");
+    let config = FfiCoreConfig {
+        data_dir: dir.to_string_lossy().into_owned(),
+        server_base_url: "https://pod.invalid".to_owned(),
+        log_filter: None,
+        worker_threads: Some(2),
+        account_id: None,
+        device_id: None,
+    };
+    let core = FfiCore::start(config).expect("start");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install mock transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+    }
+    let _ = core.poll_events(64);
+
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "cutoffAt": 1_797_000_000_000_i64,
+        "buckets": [
+            {"scope": "older_than_7d", "fileCount": 2, "bytes": 12345},
+            {"scope": "within_7d", "fileCount": 1, "bytes": 678},
+            {"scope": "all", "fileCount": 3, "bytes": 13023}
+        ],
+        "usage": {"usedBytes": 13023, "quotaBytes": 1073741824_i64, "fileCount": 3}
+    }));
+    let preview = core.attachment_cleanup_preview().expect("cleanup preview");
+    assert_eq!(preview.cutoff_at, 1_797_000_000_000_i64);
+    assert_eq!(preview.buckets.len(), 3);
+    assert_eq!(preview.buckets[0].scope, "older_than_7d");
+    assert_eq!(preview.buckets[0].file_count, 2);
+    assert_eq!(preview.buckets[0].bytes, 12345);
+    assert_eq!(preview.buckets[1].scope, "within_7d");
+    assert_eq!(preview.buckets[2].scope, "all");
+    assert_eq!(preview.usage.used_bytes, 13023);
+    assert_eq!(preview.usage.quota_bytes, 1_073_741_824);
+    assert_eq!(preview.usage.file_count, 3);
+    assert_eq!(
+        core.attachment_usage().expect("usage").used_bytes,
+        13023,
+        "preview usage 回写 core attachment usage cache"
+    );
+    let request = transport.last_request().expect("preview request");
+    assert_eq!(request.method, crate::net::HttpMethod::Get);
+    assert_eq!(
+        request.url,
+        "https://pod.invalid/attachments/cleanup-preview"
+    );
+    assert!(request.has_bearer_auth());
+    assert!(request.body.as_deref().is_none_or(|body| body.is_empty()));
+
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "scope": "within_7d",
+        "removedFiles": 1,
+        "removedBytes": 678,
+        "usage": {"usedBytes": 12345, "quotaBytes": 1073741824_i64, "fileCount": 2}
+    }));
+    let result = core
+        .cleanup_attachments("within_7d".to_owned())
+        .expect("cleanup");
+    assert_eq!(result.scope, "within_7d");
+    assert_eq!(result.removed_files, 1);
+    assert_eq!(result.removed_bytes, 678);
+    assert_eq!(result.usage.used_bytes, 12345);
+    assert_eq!(result.usage.file_count, 2);
+    assert_eq!(core.attachment_usage().expect("usage").used_bytes, 12345);
+    let request = transport.last_request().expect("cleanup request");
+    assert_eq!(request.method, crate::net::HttpMethod::Post);
+    assert_eq!(request.url, "https://pod.invalid/attachments/cleanup");
+    assert!(request.has_bearer_auth());
+    let body: serde_json::Value =
+        serde_json::from_slice(request.body.as_deref().expect("cleanup body")).unwrap();
+    assert_eq!(body, serde_json::json!({"scope": "within_7d"}));
+
+    let before = transport.request_count();
+    let err = core
+        .cleanup_attachments("OLDER_THAN_7D".to_owned())
+        .expect_err("invalid scope must fail locally");
+    assert!(
+        matches!(&err, FfiError::Protocol { status: 400, code, .. } if code == "invalid_request"),
+        "err={err:?}"
+    );
+    assert_eq!(
+        transport.request_count(),
+        before,
+        "invalid scope must not reach network"
+    );
+    assert_eq!(
+        core.attachment_usage().expect("usage").used_bytes,
+        12345,
+        "invalid scope must not change usage cache"
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// interface 16：DownloadScheduler FFI（single-flight / 多订阅 / 队列 / auto deferred）
+// ---------------------------------------------------------------------------
+
+fn ffi16_file_id(n: u64) -> String {
+    format!("{:032x}", 0x16a000_u64 + n)
+}
+
+fn wait_until_secs(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 等待 predicate 连续稳定成立 settle 时长（用于「目标已删且没有稍后出现的 .podpart」这类
+/// 初始即为真的条件，避免 release hook 后 commit 尚未开始时立即返回的测试竞态）。
+fn wait_until_stable(
+    timeout: Duration,
+    settle: Duration,
+    mut predicate: impl FnMut() -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut stable_since: Option<Instant> = None;
+    loop {
+        if predicate() {
+            let start = *stable_since.get_or_insert_with(Instant::now);
+            if start.elapsed() >= settle {
+                return true;
+            }
+        } else {
+            stable_since = None;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ffi16_same_key_multi_subscription_single_http_and_ack_boundary() {
+    let dir = temp_test_dir("ffi16join");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, gate) =
+        streaming_attachment_transport(vec![b"hello".to_vec()], Some(5));
+    install_attachment_transport(&core, transport.clone());
+    let dest1 = dir.join("join-a.bin");
+    let dest2 = dir.join("join-b.bin");
+    let h1 = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest1.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start h1");
+    recv_attachment_progress(&progress_rx, 0);
+    assert!(h1.transfer_id() != 0);
+    assert!(h1.subscription_id() != 0);
+
+    let h2 = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest2.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start h2 join");
+    assert_eq!(
+        h1.transfer_id(),
+        h2.transfer_id(),
+        "same key joins one transfer"
+    );
+    assert_ne!(h1.subscription_id(), h2.subscription_id());
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        1,
+        "single-flight: one HTTP download for two subscriptions"
+    );
+
+    gate.add_permits(1);
+    recv_attachment_progress(&progress_rx, 5);
+    assert_eq!(wait_download_result_with_timeout(&h1), Ok(5));
+    assert_eq!(wait_download_result_with_timeout(&h2), Ok(5));
+    assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"hello");
+    assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"hello");
+
+    // B2：成功订阅未 ack 前，permit 不能释放：另一个 ChatAttach 请求必须排队，不能开第二个 HTTP。
+    let h3 = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(51),
+            dir.join("join-c.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("queue h3");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        1,
+        "both success subscriptions pending ack => permit still held"
+    );
+
+    h1.ack_processed();
+    h1.ack_processed(); // 幂等 no-op
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        1,
+        "one pending ack still holds the transfer permit"
+    );
+    h2.ack_processed();
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || {
+            transport.calls.load(Ordering::SeqCst) >= 2
+        }),
+        "all acks release permit => next queued transfer dispatches"
+    );
+    h3.cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&h3),
+        Err(FfiError::Cancelled)
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi16_cancel_one_subscription_keeps_other_subscription_running() {
+    let dir = temp_test_dir("ffi16cancelone");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, gate) =
+        streaming_attachment_transport(vec![b"hello".to_vec()], Some(5));
+    install_attachment_transport(&core, transport.clone());
+    let dest1 = dir.join("cancel-one-a.bin");
+    let dest2 = dir.join("cancel-one-b.bin");
+    let h1 = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest1.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start h1");
+    recv_attachment_progress(&progress_rx, 0);
+    let h2 = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest2.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start h2");
+    assert_eq!(h1.transfer_id(), h2.transfer_id());
+
+    h1.cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&h1),
+        Err(FfiError::Cancelled)
+    );
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        1,
+        "cancel one of two subscriptions must not abort in-flight network"
+    );
+    gate.add_permits(1);
+    recv_attachment_progress(&progress_rx, 5);
+    assert_eq!(wait_download_result_with_timeout(&h2), Ok(5));
+    assert!(
+        !dest1.exists(),
+        "canceled subscription must not write its dest"
+    );
+    assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"hello");
+    h2.ack_processed();
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi16_interactive_queue_full_and_auto_deferred_recovery() {
+    let dir = temp_test_dir("ffi16queue");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, _gate) =
+        streaming_attachment_transport(vec![b"hi".to_vec()], Some(2));
+    install_attachment_transport(&core, transport.clone());
+    let inflight = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(100),
+            dir.join("q-inflight.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("inflight");
+    recv_attachment_progress(&progress_rx, 0);
+    assert!(inflight.transfer_id() != 0);
+
+    let mut waiting = Vec::new();
+    for n in 1..=16u64 {
+        let handle = core
+            .start_attachment_download_with_class(
+                ffi16_file_id(100 + n),
+                dir.join(format!("q-wait-{n}.bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+                FfiDownloadClass::Interactive,
+                FfiDownloadOrigin::Explicit,
+            )
+            .expect("interactive waiting within cap16");
+        assert!(handle.transfer_id() != 0);
+        waiting.push(handle);
+    }
+    let err = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(300),
+            dir.join("q-over.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .err()
+        .expect("17th explicit interactive must be Backpressure");
+    assert!(
+        matches!(err, FfiError::Backpressure { .. }),
+        "queue full must map to Backpressure: {err:?}"
+    );
+
+    // AutoPrefetch 在 waiting cap 满时不抛错，而是进 deferred FIFO；返回 handle、未分配 transfer。
+    let deferred = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(301),
+            dir.join("q-auto-deferred.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("auto deferred must not throw Backpressure");
+    assert_eq!(deferred.transfer_id(), 0, "deferred not admitted yet");
+    assert_eq!(deferred.subscription_id(), 0);
+    assert_eq!(deferred.progress().received, 0);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+    // 一个 waiting 被取消 → 空出 waiting slot → helper 自动把 deferred 准入为 waiting。
+    waiting[0].cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&waiting[0]),
+        Err(FfiError::Cancelled)
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(2), || deferred.transfer_id() != 0),
+        "cancel waiting frees slot => deferred auto admitted"
+    );
+    assert!(deferred.transfer_id() != 0);
+    assert_eq!(
+        deferred.progress().received,
+        0,
+        "admitted as waiting, no HTTP yet"
+    );
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    deferred.cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&deferred),
+        Err(FfiError::Cancelled)
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi16_auto_waterline_ten_images_defers_and_recovers() {
+    let dir = temp_test_dir("ffi16ten");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, gate) =
+        streaming_attachment_transport(vec![b"img".to_vec()], Some(3));
+    install_attachment_transport(&core, transport.clone());
+    let inflight = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(400),
+            dir.join("img-0.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("image0 inflight");
+    recv_attachment_progress(&progress_rx, 0);
+
+    let mut auto_waiting = Vec::new();
+    for n in 1..=8u64 {
+        let handle = core
+            .start_attachment_download_with_class(
+                ffi16_file_id(400 + n),
+                dir.join(format!("img-{n}.bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+                FfiDownloadClass::Interactive,
+                FfiDownloadOrigin::AutoPrefetch,
+            )
+            .expect("auto waiting <=8");
+        assert!(handle.transfer_id() != 0);
+        auto_waiting.push(handle);
+    }
+    let deferred = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(409),
+            dir.join("img-9.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("10th image auto deferred (no QueueFull)");
+    assert_eq!(deferred.transfer_id(), 0);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+    // 第 1 张完成并 ack → 释放 permit → 下一张自动 waiting 进入 in-flight；
+    // 再取消一个 auto waiting → 空 waiting slot → deferred（第 10 张）被准入。
+    gate.add_permits(1);
+    recv_attachment_progress(&progress_rx, 3);
+    assert_eq!(wait_download_result_with_timeout(&inflight), Ok(3));
+    inflight.ack_processed();
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || {
+            transport.calls.load(Ordering::SeqCst) >= 2
+        }),
+        "after first image ack, waiting auto image dispatches"
+    );
+    auto_waiting[0].cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&auto_waiting[0]),
+        Err(FfiError::Cancelled)
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(2), || deferred.transfer_id() != 0),
+        "10th image auto deferred admitted after waiting slot freed"
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi16_auto_prefetch_non_interactive_is_invalid_before_active_join() {
+    let dir = temp_test_dir("ffi16origin");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, _gate) =
+        streaming_attachment_transport(vec![b"x".to_vec()], Some(1));
+    install_attachment_transport(&core, transport.clone());
+    let dest = dir.join("origin-chat.bin");
+    let live = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("chat attach inflight");
+    recv_attachment_progress(&progress_rx, 0);
+
+    for class in [FfiDownloadClass::ChatAttach, FfiDownloadClass::DriveBulk] {
+        let err = core
+            .start_attachment_download_with_class(
+                T_ATTACHMENT_ID.to_owned(),
+                dest.to_string_lossy().into_owned(),
+                class,
+                FfiDownloadOrigin::AutoPrefetch,
+            )
+            .err()
+            .expect("AutoPrefetch+non-interactive must fail even for active key");
+        assert!(
+            matches!(&err, FfiError::Protocol { status: 400, code, .. } if code == "invalid_request"),
+            "expected invalid_request, got {err:?}"
+        );
+    }
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    live.cancel();
+    assert_eq!(
+        wait_download_result_with_timeout(&live),
+        Err(FfiError::Cancelled)
+    );
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// FFI-05：commit lane 单写者 / 锁外慢盘 / postcheck-dispose 线性化
+// ---------------------------------------------------------------------------
+
+fn install_commit_block_hook(
+    core: &Arc<FfiCore>,
+) -> (Receiver<()>, MpscSender<()>, Arc<AtomicBool>) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered = std::sync::Mutex::new(entered_tx);
+    let release = std::sync::Mutex::new(release_rx);
+    core.set_download_commit_hook_for_test(Some(Arc::new(move |_dest: &str| {
+        let _ = entered.lock().expect("entered lock").send(());
+        let _ = release.lock().expect("release lock").recv();
+    })));
+    (entered_rx, release_tx, Arc::new(AtomicBool::new(false)))
+}
+
+#[test]
+fn ffi05_slow_commit_does_not_block_poll_events_or_send() {
+    let dir = temp_test_dir("ffi05slow");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+        let mut upsert = ConversationUpsert::new("ffi05-c1", ConversationType::DmAgent);
+        upsert.title = "ffi05".to_owned();
+        guard
+            .upsert_conversation(&upsert)
+            .expect("upsert conversation");
+    }
+    let body = b"ffi05-body".to_vec();
+    transport.respond_raw(body_response(&body));
+    let (entered_rx, release_tx, _) = install_commit_block_hook(&core);
+    let dest = dir.join("slow-commit.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit hook entered");
+
+    let poll_started = Instant::now();
+    let _ = core.poll_events(16);
+    assert!(
+        poll_started.elapsed() < Duration::from_secs(1),
+        "poll_events must not wait for a slow rename/commit hook"
+    );
+
+    transport.respond_error(500, "internal_error", "send-during-blocked-commit");
+    let send_started = Instant::now();
+    let send_result = core.send_text(
+        "ffi05-c1".to_owned(),
+        "send-during-commit".to_owned(),
+        "ffi05-cmid".to_owned(),
+        None,
+    );
+    assert!(
+        send_started.elapsed() < Duration::from_secs(2),
+        "send_text must not block on the commit lane hook"
+    );
+    assert!(
+        matches!(&send_result, Err(FfiError::Protocol { status: 500, .. })),
+        "send should reach mocked transport and return its 500: {send_result:?}"
+    );
+
+    release_tx.send(()).expect("release commit hook");
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Ok(body.len() as u64)
+    );
+    assert_eq!(std::fs::read(&dest).expect("read dest"), body);
+    assert!(podpart_files(&dir).is_empty());
+    download.ack_processed();
+    core.set_download_commit_hook_for_test(None);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi05_dispose_first_cancels_and_deletes_committed_file() {
+    let dir = temp_test_dir("ffi05dispfirst");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    transport.respond_raw(body_response(b"dispose-first"));
+    let (entered_rx, release_tx, _) = install_commit_block_hook(&core);
+    let dest = dir.join("dispose-first.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit hook entered");
+
+    // dispose 先拿 state 锁：epoch++ → waitResult 立即 Cancelled；随后放行 hook，
+    // commit 即便已落盘，postcheck 在 state 锁内发现 epoch 变化 → 删目标。
+    core.shutdown().expect("shutdown while commit blocked");
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Err(FfiError::Cancelled),
+        "dispose first must win"
+    );
+    release_tx.send(()).expect("release commit hook");
+    assert!(
+        wait_until_stable(Duration::from_secs(3), Duration::from_millis(150), || {
+            !dest.exists() && podpart_files(&dir).is_empty()
+        }),
+        "postcheck after dispose must remove committed target and leave no .podpart"
+    );
+    assert!(
+        !dest.exists(),
+        "dispose-first stale commit must not leave file"
+    );
+    assert!(podpart_files(&dir).is_empty());
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi05_logout_during_blocked_commit_cancels_and_deletes() {
+    let dir = temp_test_dir("ffi05logout");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    transport.respond_raw(body_response(b"logout-first"));
+    let (entered_rx, release_tx, _) = install_commit_block_hook(&core);
+    let dest = dir.join("logout-first.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit hook entered");
+
+    // 登出网络在 mock 下调成 500：本地登出/下载 dispose 仍必须发生（logout 文档语义）。
+    transport.respond_error(500, "logout_failed", "mock logout error");
+    let logout_result = core.logout();
+    assert!(
+        logout_result.is_err(),
+        "mock logout network failure returns Err (but local dispose still runs)"
+    );
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Err(FfiError::Cancelled),
+        "logout dispose must cancel in-flight subscription immediately"
+    );
+    release_tx.send(()).expect("release commit hook");
+    assert!(
+        wait_until_stable(Duration::from_secs(3), Duration::from_millis(150), || {
+            !dest.exists() && podpart_files(&dir).is_empty()
+        }),
+        "logout-first stale commit must be removed after hook release"
+    );
+    assert!(!dest.exists());
+    assert!(podpart_files(&dir).is_empty());
+
+    core.set_download_commit_hook_for_test(None);
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi05_finish_first_success_is_not_killed_by_later_dispose() {
+    let dir = temp_test_dir("ffi05finishfirst");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    let body = b"finish-first-body".to_vec();
+    transport.respond_raw(body_response(&body));
+    let dest = dir.join("finish-first.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    let first = wait_download_result_with_timeout(&download);
+    assert_eq!(first, Ok(body.len() as u64));
+    assert_eq!(std::fs::read(&dest).expect("read dest"), body);
+
+    // outcome 已设置（commit+postcheck 在 state 锁内完成）之后 dispose：first-win 不清掉成功。
+    core.shutdown().expect("shutdown after finish");
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Ok(body.len() as u64),
+        "finish-first success must not be overwritten by later dispose"
+    );
+    assert_eq!(std::fs::read(&dest).expect("dest kept"), body);
+    download.ack_processed();
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi05_generation_change_after_commit_precheck_deletes_target() {
+    let dir = temp_test_dir("ffi05genpost");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    transport.respond_raw(body_response(b"stale-after-commit"));
+    let (entered_rx, release_tx, _) = install_commit_block_hook(&core);
+    let dest = dir.join("gen-stale-after-commit.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit hook entered");
+
+    // 无 dispose epoch 变化，只换认证代次：postcheck 必须在 state 锁内判 stale 并删文件。
+    {
+        let guard = core.test_lock();
+        guard.session().clear();
+        guard.session().set(m4_token_record("https://pod.invalid"));
+    }
+    release_tx.send(()).expect("release commit hook");
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Err(FfiError::Cancelled)
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(2), || {
+            !dest.exists() && podpart_files(&dir).is_empty()
+        }),
+        "generation postcheck failure must remove target / temp"
+    );
+    assert!(!dest.exists());
+    assert!(podpart_files(&dir).is_empty());
+
+    core.set_download_commit_hook_for_test(None);
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi05_commit_lane_is_single_writer_for_concurrent_transfers() {
+    let dir = temp_test_dir("ffi05single");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    // 并发 transport 不保证 response/transfer 对应；单写者测试用同一 payload，只验证串行性。
+    transport.respond_raw(body_response(b"aaaa"));
+    transport.respond_raw(body_response(b"aaaa"));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    {
+        let active = Arc::clone(&active);
+        let max_active = Arc::clone(&max_active);
+        core.set_download_commit_hook_for_test(Some(Arc::new(move |_dest: &str| {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            active.fetch_sub(1, Ordering::SeqCst);
+        })));
+    }
+    let dest1 = dir.join("single-a.bin");
+    let dest2 = dir.join("single-b.bin");
+    let d1 = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(501),
+            dest1.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start d1");
+    let d2 = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(502),
+            dest2.to_string_lossy().into_owned(),
+            FfiDownloadClass::DriveBulk,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start d2");
+    assert_eq!(wait_download_result_with_timeout(&d1), Ok(4));
+    assert_eq!(wait_download_result_with_timeout(&d2), Ok(4));
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "commit lane must serialize all commits (single writer)"
+    );
+    assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"aaaa");
+    assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"aaaa");
+    d1.ack_processed();
+    d2.ack_processed();
+    core.set_download_commit_hook_for_test(None);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// task-73：review 阻断修复（ack 串线 / deferred 吸收 / cancel 竞态 / dispose 唤醒 / abort permit）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn task73_ack_notify_is_per_transfer_for_two_classes_out_of_order() {
+    let dir = temp_test_dir("task73ack");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    for _ in 0..4 {
+        transport.respond_raw(body_response(b"aaaa"));
+    }
+    let a_id = ffi16_file_id(701);
+    let b_id = ffi16_file_id(702);
+    let a2_id = ffi16_file_id(703);
+    let b2_id = ffi16_file_id(704);
+    let a = core
+        .start_attachment_download_with_class(
+            a_id.clone(),
+            dir.join("ack-a.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start A ChatAttach");
+    let b = core
+        .start_attachment_download_with_class(
+            b_id.clone(),
+            dir.join("ack-b.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::DriveBulk,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start B DriveBulk");
+    let a2 = core
+        .start_attachment_download_with_class(
+            a2_id.clone(),
+            dir.join("ack-a2.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("queue A2");
+    let b2 = core
+        .start_attachment_download_with_class(
+            b2_id.clone(),
+            dir.join("ack-b2.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::DriveBulk,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("queue B2");
+    assert_eq!(wait_download_result_with_timeout(&a), Ok(4));
+    assert_eq!(wait_download_result_with_timeout(&b), Ok(4));
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || {
+            core.download_ack_waiters_for_test() == 2
+        }),
+        "A/B success finish_success must both be waiting on ack"
+    );
+    assert_eq!(transport.request_count(), 2, "only A and B in flight");
+
+    // 乱序：先 ack B。只允许 B 的 finish_success 被唤醒；A 的仍等自己的 ack。
+    b.ack_processed();
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || transport.request_count() == 3),
+        "B ack releases B permit => B2 starts"
+    );
+    let requests = transport.requests();
+    assert!(
+        requests.iter().any(|request| request.url.contains(&b2_id)),
+        "B2 should dispatch on B ack"
+    );
+    assert!(
+        !requests.iter().any(|request| request.url.contains(&a2_id)),
+        "A2 must NOT dispatch when only B acked (per-transfer notify)"
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        transport.request_count(),
+        3,
+        "no cross-talk: count remains 3 until A ack"
+    );
+
+    a.ack_processed();
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || transport.request_count() == 4),
+        "A ack releases A permit => A2 starts"
+    );
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .any(|request| request.url.contains(&a2_id))
+    );
+    assert_eq!(wait_download_result_with_timeout(&a2), Ok(4));
+    assert_eq!(wait_download_result_with_timeout(&b2), Ok(4));
+    a2.ack_processed();
+    b2.ack_processed();
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task73_explicit_same_key_absorbs_deferred_auto_with_one_http() {
+    let dir = temp_test_dir("task73absorb");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, gate) =
+        streaming_attachment_transport(vec![b"hello".to_vec()], Some(5));
+    install_attachment_transport(&core, transport.clone());
+    let _filler = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(800),
+            dir.join("absorb-filler.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("filler in-flight");
+    recv_attachment_progress(&progress_rx, 0);
+
+    let mut auto_waiting = Vec::new();
+    for n in 1..=8u64 {
+        auto_waiting.push(
+            core.start_attachment_download_with_class(
+                ffi16_file_id(800 + n),
+                dir.join(format!("absorb-auto-{n}.bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+                FfiDownloadClass::Interactive,
+                FfiDownloadOrigin::AutoPrefetch,
+            )
+            .expect("auto waiting"),
+        );
+    }
+    // d1 在队头；target 排在后面。旧实现 drain 被 d1 的 AutoPrefetchDeferred 挡住，
+    // 不会触及 target，于是 explicit 先完成后再重试 target → 第二次 HTTP。
+    let d1 = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(809),
+            dir.join("absorb-d1.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("deferred d1");
+    assert_eq!(d1.transfer_id(), 0);
+    let target_id = ffi16_file_id(810);
+    let auto_target = core
+        .start_attachment_download_with_class(
+            target_id.clone(),
+            dir.join("absorb-auto-target.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("deferred target auto");
+    assert_eq!(auto_target.transfer_id(), 0);
+
+    // Explicit Download/Save（ChatAttach）启动 new transfer；需吸收同 key deferred Decode，
+    // auto waiter 仍得到结果但不能再发一次 HTTP。
+    let explicit_target = core
+        .start_attachment_download_with_class(
+            target_id.clone(),
+            dir.join("absorb-explicit-target.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("explicit target");
+    assert_ne!(explicit_target.transfer_id(), 0);
+    assert_eq!(
+        auto_target.transfer_id(),
+        explicit_target.transfer_id(),
+        "same-key deferred auto must be absorbed into the explicit transfer"
+    );
+    assert_ne!(
+        auto_target.subscription_id(),
+        0,
+        "absorbed auto subscription must be a real scheduler subscription"
+    );
+    recv_attachment_progress(&progress_rx, 0);
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        2,
+        "only filler + explicit target HTTP; absorbed auto must not add a second request"
+    );
+
+    gate.add_permits(2);
+    assert_eq!(wait_download_result_with_timeout(&explicit_target), Ok(5));
+    assert_eq!(wait_download_result_with_timeout(&auto_target), Ok(5));
+    assert_eq!(
+        std::fs::read(dir.join("absorb-explicit-target.bin")).expect("explicit dest"),
+        b"hello"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("absorb-auto-target.bin")).expect("auto dest"),
+        b"hello"
+    );
+    explicit_target.ack_processed();
+    auto_target.ack_processed();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        2,
+        "after ack no deferred retry may duplicate the absorbed key"
+    );
+    assert_eq!(d1.transfer_id(), 0, "other deferred entry remains queued");
+    let _ = auto_waiting;
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task73_cancel_after_deferred_admission_is_not_stale_noop() {
+    let dir = temp_test_dir("task73cancelrace");
+    let core = m4_download_core(&dir);
+    let (transport, progress_rx, _gate) =
+        streaming_attachment_transport(vec![b"xy".to_vec()], Some(2));
+    install_attachment_transport(&core, transport.clone());
+    let _filler = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(820),
+            dir.join("cancel-filler.bin").to_string_lossy().into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("filler inflight");
+    recv_attachment_progress(&progress_rx, 0);
+
+    let mut waiting = Vec::new();
+    for n in 1..=8u64 {
+        waiting.push(
+            core.start_attachment_download_with_class(
+                ffi16_file_id(820 + n),
+                dir.join(format!("cancel-auto-{n}.bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+                FfiDownloadClass::Interactive,
+                FfiDownloadOrigin::AutoPrefetch,
+            )
+            .expect("auto waiting"),
+        );
+    }
+    let target = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(829),
+            dir.join("cancel-target-deferred.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("target deferred");
+    assert_eq!(target.transfer_id(), 0);
+
+    // 在 target.cancel() 读 state 锁之前，先由 hook cancel 一个 waiting auto → drain 同步把
+    // target 从 deferred 准入为 waiting subscription。若 cancel 用旧 binding_copy，它会拿
+    // deferred_id→remove None→no-op；锁内重读 binding 才能取消刚准入的 subscription。
+    let fired = Arc::new(AtomicBool::new(false));
+    let waiting_handle = Arc::clone(&waiting[0]);
+    let fired_hook = Arc::clone(&fired);
+    core.set_download_cancel_before_lock_hook_for_test(Some(Arc::new(move || {
+        if !fired_hook.swap(true, Ordering::SeqCst) {
+            waiting_handle.cancel();
+        }
+    })));
+    target.cancel();
+    assert!(fired.load(Ordering::SeqCst), "cancel race hook should run");
+    assert_ne!(
+        target.transfer_id(),
+        0,
+        "drain admitted target during cancel's pre-lock window"
+    );
+    assert_eq!(
+        wait_download_result_with_timeout(&target),
+        Err(FfiError::Cancelled),
+        "cancel must cancel newly admitted subscription, not no-op on stale deferred id"
+    );
+    assert_eq!(
+        wait_download_result_with_timeout(&waiting[0]),
+        Err(FfiError::Cancelled)
+    );
+    core.set_download_cancel_before_lock_hook_for_test(None);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task73_dispose_wakes_finish_success_waiting_on_ack() {
+    let dir = temp_test_dir("task73disposeack");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    let body = b"wait-ack-body".to_vec();
+    transport.respond_raw(body_response(&body));
+    let dest = dir.join("wait-ack.bin");
+    let download = core
+        .start_attachment_download_with_class(
+            T_ATTACHMENT_ID.to_owned(),
+            dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start download");
+    assert_eq!(
+        wait_download_result_with_timeout(&download),
+        Ok(body.len() as u64)
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(2), || {
+            core.download_ack_waiters_for_test() == 1
+        }),
+        "success task should be blocked waiting for ack"
+    );
+    core.shutdown().expect("shutdown while ack waiter blocked");
+    assert!(
+        wait_until_secs(Duration::from_secs(2), || {
+            core.download_ack_waiters_for_test() == 0
+        }),
+        "dispose must notify per-transfer ack waiter and let finish_success exit"
+    );
+    assert_eq!(
+        download.wait_result(),
+        Ok(body.len() as u64),
+        "finish-first outcome remains success after dispose"
+    );
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task73_task_aborted_returns_permits_and_dispatches_next_waiting_transfer() {
+    let dir = temp_test_dir("task73abort");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    transport.respond_raw(body_response(b"aaaa"));
+    transport.respond_raw(body_response(b"aaaa"));
+    let first = Arc::new(AtomicBool::new(true));
+    let first_hook = Arc::clone(&first);
+    core.set_download_commit_hook_for_test(Some(Arc::new(move |_dest: &str| {
+        if first_hook.swap(false, Ordering::SeqCst) {
+            panic!("task73 abort hook");
+        }
+    })));
+    let a_dest = dir.join("abort-a.bin");
+    let b_dest = dir.join("abort-b.bin");
+    let a = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(901),
+            a_dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start A");
+    let b = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(902),
+            b_dest.to_string_lossy().into_owned(),
+            FfiDownloadClass::ChatAttach,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("queue B behind A");
+    assert_eq!(
+        wait_download_result_with_timeout(&a),
+        Err(FfiError::Cancelled),
+        "panic task aborted must wake A with Cancelled"
+    );
+    assert_eq!(
+        wait_download_result_with_timeout(&b),
+        Ok(4),
+        "task_aborted must spawn permits returned by on_finished; B must run"
+    );
+    assert!(!a_dest.exists(), "aborted A must not write target");
+    assert_eq!(std::fs::read(&b_dest).expect("B dest"), b"aaaa");
+    assert!(
+        !first.load(Ordering::SeqCst),
+        "first commit hook should have fired"
+    );
+    b.ack_processed();
+    core.set_download_commit_hook_for_test(None);
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task73_task_aborted_spawns_permit_and_drains_deferred_auto() {
+    let dir = temp_test_dir("task73abortdrain");
+    let core = m4_download_core(&dir);
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+    }
+    transport.respond_raw(body_response(b"zz"));
+    transport.respond_raw(body_response(b"zz"));
+    let first = Arc::new(AtomicBool::new(true));
+    let first_hook = Arc::clone(&first);
+    core.set_download_commit_hook_for_test(Some(Arc::new(move |_dest: &str| {
+        if first_hook.swap(false, Ordering::SeqCst) {
+            panic!("task73 abort drain hook");
+        }
+    })));
+    let filler = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(910),
+            dir.join("abort-drain-filler.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::Explicit,
+        )
+        .expect("start filler in-flight");
+    let mut auto_waiting = Vec::new();
+    for n in 1..=8u64 {
+        auto_waiting.push(
+            core.start_attachment_download_with_class(
+                ffi16_file_id(910 + n),
+                dir.join(format!("abort-drain-auto-{n}.bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+                FfiDownloadClass::Interactive,
+                FfiDownloadOrigin::AutoPrefetch,
+            )
+            .expect("auto waiting"),
+        );
+    }
+    let target = core
+        .start_attachment_download_with_class(
+            ffi16_file_id(919),
+            dir.join("abort-drain-deferred-target.bin")
+                .to_string_lossy()
+                .into_owned(),
+            FfiDownloadClass::Interactive,
+            FfiDownloadOrigin::AutoPrefetch,
+        )
+        .expect("deferred target");
+    assert_eq!(target.transfer_id(), 0);
+
+    assert_eq!(
+        wait_download_result_with_timeout(&filler),
+        Err(FfiError::Cancelled),
+        "panic aborted filler must wake wait_result Cancelled"
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || transport.request_count() >= 2),
+        "task_aborted must spawn the waiting auto permit returned by on_finished"
+    );
+    assert!(
+        wait_until_secs(Duration::from_secs(3), || target.transfer_id() != 0),
+        "task_aborted must drain deferred auto into the freed auto-waiting slot"
+    );
+    assert!(!first.load(Ordering::SeqCst));
+    core.set_download_commit_hook_for_test(None);
+    let _ = auto_waiting;
+
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi17_sync_scheduler_round_trips_all_effect_groups_and_bumps_interface() {
+    use super::dto::{FfiPendingWarm, FfiWarmStartOutcome};
+    use super::sync_scheduler::{
+        FfiBackfillDeferReason, FfiBackfillFailReason, FfiSyncEffect, FfiSyncFailure,
+        FfiSyncFailureKind, FfiSyncJobKind, FfiSyncTrigger,
+    };
+
+    let (core, dir) = local_ffi_core("ffi17_scheduler");
+    assert_eq!(FFI_INTERFACE_VERSION, 19);
+
+    // Reset starts offline: no action, no wake.
+    assert_eq!(core.sync_scheduler_next(0).action, None);
+    assert_eq!(core.sync_scheduler_next(0).wake_at_ms, None);
+
+    // Backfill action -> NotReady defer -> RefreshSucceeded promotes -> completed.
+    core.sync_scheduler_on_trigger(FfiSyncTrigger::Online);
+    core.sync_scheduler_enqueue_backfill("c1".to_owned(), 0, 10);
+    let action = core
+        .sync_scheduler_next(100)
+        .action
+        .expect("backfill action");
+    assert_eq!(action.kind, FfiSyncJobKind::Backfill);
+    assert_eq!(action.conversation_id, "c1");
+    assert_eq!(
+        (action.after_seq, action.until_seq, action.limit),
+        (0, 10, 100)
+    );
+    assert_eq!((action.round, action.attempt), (1, 1));
+    assert_eq!(action.generation, None);
+
+    let effects = core.sync_scheduler_report_backfill_error(
+        action.job_id,
+        100,
+        FfiSyncFailure {
+            kind: FfiSyncFailureKind::NotReady,
+            http_status: None,
+            retryable: None,
+            code: Some("warming".to_owned()),
+        },
+    );
+    assert!(matches!(
+        &effects[0],
+        FfiSyncEffect::BackfillDeferred { conversation_id, reason: FfiBackfillDeferReason::NotReady, code: Some(code) }
+            if conversation_id == "c1" && code == "warming"
+    ));
+    assert_eq!(core.sync_scheduler_next(100).action, None);
+
+    core.sync_scheduler_on_trigger(FfiSyncTrigger::RefreshSucceeded);
+    let action = core
+        .sync_scheduler_next(101)
+        .action
+        .expect("promoted action");
+    assert_eq!((action.round, action.attempt), (1, 1));
+    let effects = core.sync_scheduler_report_backfill(
+        action.job_id,
+        102,
+        FfiBackfillResult {
+            fetched: 2,
+            applied: 2,
+            last_seq: 10,
+            complete: true,
+        },
+    );
+    assert!(matches!(
+        &effects[0],
+        FfiSyncEffect::BackfillCompleted { conversation_id, rounds: 1, fetched: 2, applied: 2, last_seq: 10 }
+            if conversation_id == "c1"
+    ));
+
+    // Warm candidate -> NotReady timer (500ms) -> Online clears it immediately -> success.
+    core.sync_scheduler_update_warm_candidates(vec![FfiPendingWarm {
+        conversation_id: "w1".to_owned(),
+        target_seq: 10,
+        generation: 7,
+        server_retained_from_seq: None,
+        remote_has_more: None,
+        updated_at: 0,
+    }]);
+    core.sync_scheduler_hint_warm_start("w1".to_owned(), true);
+    let warm = core.sync_scheduler_next(200).action.expect("warm action");
+    assert_eq!(warm.kind, FfiSyncJobKind::WarmStart);
+    assert_eq!(warm.generation, Some(7));
+    assert_eq!((warm.round, warm.attempt, warm.limit), (0, 0, 0));
+    let effects = core.sync_scheduler_report_warm_error(
+        warm.job_id,
+        200,
+        FfiSyncFailure {
+            kind: FfiSyncFailureKind::NotReady,
+            http_status: None,
+            retryable: None,
+            code: None,
+        },
+    );
+    assert!(effects.is_empty());
+    let poll = core.sync_scheduler_next(699);
+    assert!(poll.action.is_none());
+    assert_eq!(poll.wake_at_ms, Some(700));
+    core.sync_scheduler_on_trigger(FfiSyncTrigger::Online);
+    let warm = core
+        .sync_scheduler_next(201)
+        .action
+        .expect("notready cleared action");
+    assert_eq!(warm.generation, Some(7));
+    let effects = core.sync_scheduler_report_warm(
+        warm.job_id,
+        201,
+        FfiWarmStartOutcome {
+            conversation_id: "w1".to_owned(),
+            fetched: 1,
+            applied: 1,
+            head_seq: Some(10),
+            last_seq: 10,
+            recv_seq: 10,
+            synced_seq: 10,
+            local_floor_seq: 0,
+            stale: false,
+        },
+    );
+    assert!(matches!(
+        &effects[0],
+        FfiSyncEffect::WarmCompleted { conversation_id, fetched: 1, applied: 1, last_seq: 10 }
+            if conversation_id == "w1"
+    ));
+
+    // New generation -> terminal -> no action; then reset clears everything and shutdown auto-resets.
+    core.sync_scheduler_update_warm_candidates(vec![FfiPendingWarm {
+        conversation_id: "w1".to_owned(),
+        target_seq: 10,
+        generation: 8,
+        server_retained_from_seq: None,
+        remote_has_more: None,
+        updated_at: 0,
+    }]);
+    let warm = core
+        .sync_scheduler_next(300)
+        .action
+        .expect("new generation action");
+    assert_eq!(warm.generation, Some(8));
+    let effects = core.sync_scheduler_report_warm_error(
+        warm.job_id,
+        300,
+        FfiSyncFailure {
+            kind: FfiSyncFailureKind::Protocol,
+            http_status: Some(404),
+            retryable: Some(false),
+            code: Some("conversation_not_found".to_owned()),
+        },
+    );
+    assert!(matches!(
+        &effects[0],
+        FfiSyncEffect::WarmTerminal { conversation_id, generation: 8, code: Some(code) }
+            if conversation_id == "w1" && code == "conversation_not_found"
+    ));
+    assert_eq!(core.sync_scheduler_next(300).action, None);
+    // A fatal terminal backfill still reports BackfillFailed, and reset makes old jobs no-ops.
+    core.sync_scheduler_enqueue_backfill("c2".to_owned(), 0, 10);
+    let action = core
+        .sync_scheduler_next(301)
+        .action
+        .expect("c2 backfill action");
+    let effects = core.sync_scheduler_report_backfill_error(
+        action.job_id,
+        301,
+        FfiSyncFailure {
+            kind: FfiSyncFailureKind::Protocol,
+            http_status: Some(400),
+            retryable: Some(false),
+            code: Some("bad_request".to_owned()),
+        },
+    );
+    assert!(matches!(
+        &effects[0],
+        FfiSyncEffect::BackfillFailed { conversation_id, reason: FfiBackfillFailReason::Fatal, code: Some(code) }
+            if conversation_id == "c2" && code == "bad_request"
+    ));
+    core.sync_scheduler_reset();
+    let poll = core.sync_scheduler_next(301);
+    assert!(poll.action.is_none());
+    assert!(poll.wake_at_ms.is_none());
+    core.sync_scheduler_on_trigger(FfiSyncTrigger::Online);
+    core.sync_scheduler_enqueue_backfill("c3".to_owned(), 0, 10);
+    let action = core
+        .sync_scheduler_next(302)
+        .action
+        .expect("post-reset action");
+    assert!(action.job_id > warm.job_id);
+    // shutdown auto-reset: state is gone and next is empty.
+    core.shutdown().expect("shutdown");
+    assert_eq!(core.sync_scheduler_next(302).action, None);
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn ffi19_message(
+    id: &str,
+    conv: &str,
+    seq: i64,
+    sender_kind: &str,
+    reply: Option<(&str, i64)>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "messageId": id,
+        "conversationId": conv,
+        "seq": seq,
+        "sender": if sender_kind == "system" { serde_json::json!({"kind":"system"}) } else { serde_json::json!({"kind": sender_kind, "id": "a1"}) },
+        "text": format!("text-{id}"),
+        "at": 1_766_580_000_000_i64 + seq,
+        "attachments": [],
+        "mentions": []
+    });
+    if let Some((target, target_seq)) = reply {
+        value["replyTo"] = serde_json::json!({"messageId": target, "seq": target_seq});
+    }
+    value
+}
+
+#[test]
+fn ffi19_pin_mute_setters_emit_pref_then_changed_and_preserve_canonical_order() {
+    let (core, dir) = local_ffi_core("ffi19prefs");
+    {
+        let mut guard = core.test_lock();
+        seed_ffi_conversation(&mut guard, "c1");
+        seed_ffi_conversation(&mut guard, "c2");
+    }
+    let _ = core.poll_events(64);
+    core.set_conversation_pinned("c1".to_owned(), true, 100)
+        .expect("pin c1");
+    let events = core.poll_events(64);
+    let pref = events.iter().position(|e| matches!(e, FfiEvent::ConversationPreferenceChanged { conversation_id, pinned_at: Some(100), muted: false } if conversation_id == "c1")).expect("pin pref event");
+    let changed = events
+        .iter()
+        .position(|e| matches!(e, FfiEvent::ConversationsChanged { .. }))
+        .expect("pin changed event");
+    assert!(
+        pref < changed,
+        "pref must precede ConversationsChanged: {events:?}"
+    );
+    let visible = core.conversations(10).expect("conversations");
+    assert_eq!(visible[0].conversation_id, "c1");
+    assert_eq!(visible[0].pinned_at, Some(100));
+    // 幂等 pin 不 bump。
+    core.set_conversation_pinned("c1".to_owned(), true, 999)
+        .expect("idempotent pin");
+    let _ = core.poll_events(64);
+    let visible = core
+        .conversations(10)
+        .expect("conversations after idempotent pin");
+    assert_eq!(visible[0].pinned_at, Some(100));
+    // mute c2 -> pref(muted=true) then changed; summary muted true；幂等同值仍发事件。
+    core.set_conversation_muted("c2".to_owned(), true)
+        .expect("mute c2");
+    let events = core.poll_events(64);
+    assert!(events.iter().any(|e| matches!(e, FfiEvent::ConversationPreferenceChanged { conversation_id, pinned_at: None, muted: true } if conversation_id == "c2")), "mute pref: {events:?}");
+    let c2 = core
+        .conversations(10)
+        .expect("conversations")
+        .into_iter()
+        .find(|c| c.conversation_id == "c2")
+        .expect("c2");
+    assert!(c2.muted);
+    assert_eq!(c2.unread_count, 0);
+    core.set_conversation_muted("c2".to_owned(), true)
+        .expect("idempotent mute");
+    let events = core.poll_events(64);
+    assert!(events.iter().any(|e| matches!(e, FfiEvent::ConversationPreferenceChanged { conversation_id, muted: true, .. } if conversation_id == "c2")));
+    assert!(
+        core.set_conversation_pinned("pod_system".to_owned(), true, 1)
+            .is_err()
+    );
+    assert!(
+        core.set_conversation_muted("pod_system".to_owned(), true)
+            .is_err()
+    );
+    core.shutdown().expect("shutdown");
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi19_context_window_two_phase_and_message_reply_seq_roundtrip() {
+    let (core, dir) = local_ffi_core("ffi19ctx");
+    let transport = Arc::new(MemoryTransport::new());
+    {
+        let mut guard = core.test_lock();
+        guard
+            .install_transport(transport.clone() as Arc<dyn HttpTransport>)
+            .expect("install transport");
+        guard.session().set(m4_token_record("https://pod.invalid"));
+        seed_ffi_conversation(&mut guard, "c1");
+    }
+    let _ = core.poll_events(64);
+    transport.respond_ok(serde_json::json!({
+        "conversationId": "c1",
+        "messages": [
+            ffi19_message("m1", "c1", 1, "account", None),
+            ffi19_message("m2", "c1", 2, "agent", Some(("m1", 1)))
+        ],
+        "lastSeq": 2
+    }));
+    transport.respond_ok(serde_json::json!({
+        "conversationId": "c1",
+        "messages": [ffi19_message("m3", "c1", 3, "account", None)],
+        "lastSeq": 3
+    }));
+    let window = core
+        .read_message_context("c1".to_owned(), "m2".to_owned(), 2, 50)
+        .expect("read context sync FFI");
+    assert!(window.target_found);
+    assert!(window.after_loaded);
+    assert_eq!(window.after_error_code, None);
+    assert_eq!(
+        window.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let target = window.messages.iter().find(|m| m.seq == 2).expect("target");
+    assert_eq!(target.message_id, "m2");
+    assert_eq!(target.sender.kind, "agent");
+    assert_eq!(target.reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(target.reply_to_seq, Some(1));
+    assert!(!target.is_mine);
+    let requests = transport.take_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].url.contains("beforeSeq=3"));
+    assert!(requests[1].url.contains("afterSeq=2"));
+    // FfiMessage.reply_to_seq 投影（不是通知/摘要）。
+    let source: Message =
+        serde_json::from_value(ffi19_message("m9", "c1", 9, "account", Some(("m1", 1))))
+            .expect("message dto");
+    {
+        let mut guard = core.test_lock();
+        guard
+            .apply_sync_event(SyncEvent::MessageAppended {
+                conversation_id: "c1".to_owned(),
+                message: source,
+                replay: false,
+            })
+            .expect("seed m9");
+    }
+    let page = core
+        .messages_latest("c1".to_owned(), 50)
+        .expect("latest ffi page");
+    let m9 = page
+        .messages
+        .iter()
+        .find(|m| m.message_id.as_deref() == Some("m9"))
+        .expect("m9 ffi message");
+    assert_eq!(m9.reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(m9.reply_to_seq, Some(1));
+    core.shutdown().expect("shutdown");
+    drop(core);
     let _ = std::fs::remove_dir_all(&dir);
 }

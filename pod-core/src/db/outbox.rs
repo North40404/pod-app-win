@@ -21,8 +21,8 @@ use crate::messages::{
 };
 
 const OUTBOX_COLUMNS: &str = "id, client_msg_id, conversation_id, text, attachments_json, \
-     mentions_json, reply_to_id, local_at, attempts, next_attempt_at, state, last_error_code, \
-     last_error_text, created_at";
+     mentions_json, reply_to_id, reply_to_seq, local_at, attempts, next_attempt_at, state, \
+     last_error_code, last_error_text, created_at";
 
 struct RawOutbox {
     id: i64,
@@ -32,6 +32,7 @@ struct RawOutbox {
     attachments_json: String,
     mentions_json: String,
     reply_to_id: Option<String>,
+    reply_to_seq: Option<i64>,
     local_at: i64,
     attempts: i64,
     next_attempt_at: i64,
@@ -50,13 +51,14 @@ fn raw_from_row(row: &Row<'_>) -> rusqlite::Result<RawOutbox> {
         attachments_json: row.get(4)?,
         mentions_json: row.get(5)?,
         reply_to_id: row.get(6)?,
-        local_at: row.get(7)?,
-        attempts: row.get(8)?,
-        next_attempt_at: row.get(9)?,
-        state: row.get(10)?,
-        last_error_code: row.get(11)?,
-        last_error_text: row.get(12)?,
-        created_at: row.get(13)?,
+        reply_to_seq: row.get(7)?,
+        local_at: row.get(8)?,
+        attempts: row.get(9)?,
+        next_attempt_at: row.get(10)?,
+        state: row.get(11)?,
+        last_error_code: row.get(12)?,
+        last_error_text: row.get(13)?,
+        created_at: row.get(14)?,
     })
 }
 
@@ -75,6 +77,7 @@ fn from_raw(raw: RawOutbox) -> Result<OutboxRecord, DbError> {
         attachments: decode_json(&raw.attachments_json, "outbox.attachments_json")?,
         mentions: decode_json(&raw.mentions_json, "outbox.mentions_json")?,
         reply_to_id: raw.reply_to_id,
+        reply_to_seq: raw.reply_to_seq,
         local_at: raw.local_at,
         attempts,
         next_attempt_at: raw.next_attempt_at,
@@ -112,8 +115,8 @@ pub(crate) fn enqueue(conn: &Connection, input: &OutboxInput) -> Result<i64, DbE
     conn.execute(
         "INSERT INTO outbox \
              (client_msg_id, conversation_id, text, attachments_json, mentions_json, \
-              reply_to_id, local_at, attempts, next_attempt_at, state, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 'queued', ?9)",
+              reply_to_id, reply_to_seq, local_at, attempts, next_attempt_at, state, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, 'queued', ?10)",
         params![
             input.client_msg_id,
             input.conversation_id,
@@ -121,6 +124,7 @@ pub(crate) fn enqueue(conn: &Connection, input: &OutboxInput) -> Result<i64, DbE
             attachments_json,
             mentions_json,
             input.reply_to_id,
+            input.reply_to_seq,
             input.local_at,
             input.next_attempt_at,
             input.created_at,
@@ -375,15 +379,16 @@ fn upsert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), DbError> {
     conn.execute(
         "INSERT INTO outbox \
              (client_msg_id, conversation_id, text, attachments_json, mentions_json, \
-              reply_to_id, local_at, attempts, next_attempt_at, state, \
+              reply_to_id, reply_to_seq, local_at, attempts, next_attempt_at, state, \
               last_error_code, last_error_text, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
          ON CONFLICT(client_msg_id) DO UPDATE SET \
              conversation_id = excluded.conversation_id, \
              text = excluded.text, \
              attachments_json = excluded.attachments_json, \
              mentions_json = excluded.mentions_json, \
              reply_to_id = excluded.reply_to_id, \
+             reply_to_seq = excluded.reply_to_seq, \
              local_at = excluded.local_at, \
              attempts = excluded.attempts, \
              next_attempt_at = excluded.next_attempt_at, \
@@ -397,6 +402,7 @@ fn upsert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), DbError> {
             attachments_json,
             mentions_json,
             entry.reply_to_id,
+            entry.reply_to_seq,
             entry.local_at,
             i64::from(entry.attempts),
             entry.next_attempt_at,
@@ -483,6 +489,7 @@ fn record_to_entry(record: OutboxRecord) -> Result<OutboxEntry, DbError> {
         attachments: record.attachments,
         mentions: record.mentions,
         reply_to_id: record.reply_to_id,
+        reply_to_seq: record.reply_to_seq,
         local_at: record.local_at,
         attempts: record.attempts,
         next_attempt_at: record.next_attempt_at,

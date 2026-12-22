@@ -257,6 +257,7 @@ fn update_agent_emits_updated_then_refreshes_agent_list() {
         .command(UiCommand::UpdateAgent {
             agent_id: "a1".to_owned(),
             name: "  新名字  ".to_owned(),
+            avatar: None,
             visibility: None,
         })
         .expect("入队编辑 agent");
@@ -315,6 +316,7 @@ fn update_agent_failure_reports_server_code() {
         .command(UiCommand::UpdateAgent {
             agent_id: "a1".to_owned(),
             name: "新名字".to_owned(),
+            avatar: None,
             visibility: Some("private".to_owned()),
         })
         .expect("入队编辑 agent");
@@ -347,6 +349,7 @@ fn update_agent_failure_reports_server_code() {
         .command(UiCommand::UpdateAgent {
             agent_id: "a1".to_owned(),
             name: "   ".to_owned(),
+            avatar: None,
             visibility: None,
         })
         .expect("入队空名字编辑");
@@ -611,4 +614,80 @@ fn delete_agent_requires_login() {
         "未登录不得联网：{:?}",
         transport.urls()
     );
+}
+
+/// 自有 agent 头像编辑（协议 05 §3.3）：`UpdateAgent.avatar` 原样上送 PATCH 请求体。
+#[test]
+fn update_agent_can_change_avatar_without_changing_visibility() {
+    let transport = Arc::new(ScriptTransport::new());
+    let mut handle = spawn_worker(Arc::clone(&transport), Duration::from_secs(2));
+    login_and_sync(&handle, &transport);
+    thread::sleep(Duration::from_millis(30));
+    let _ = drain_handle_events(&handle);
+    let base = transport.urls().len();
+    let new_avatar = "data:image/jpeg;base64,NEW";
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "agent": {
+            "agentId": "a1",
+            "ownerAccountId": ACCOUNT_ID,
+            "name": "Pod 助手",
+            "avatar": new_avatar,
+            "visibility": "private",
+            "createdAt": 1_766_580_000_000_i64,
+            "deletedAt": null,
+            "online": true,
+            "attachment": {"harnessId": "h1", "status": "attached", "attachedAt": 1}
+        }
+    }));
+    transport.respond_ok(serde_json::json!({
+        "agents": [{
+            "agentId": "a1",
+            "ownerAccountId": ACCOUNT_ID,
+            "name": "Pod 助手",
+            "avatar": new_avatar,
+            "visibility": "private",
+            "online": true,
+            "attachment": {"harnessId": "h1", "status": "attached", "attachedAt": 1}
+        }]
+    }));
+    handle
+        .command(UiCommand::UpdateAgent {
+            agent_id: "a1".to_owned(),
+            name: "Pod 助手".to_owned(),
+            avatar: Some(new_avatar.to_owned()),
+            visibility: None,
+        })
+        .expect("入队 agent 头像更新");
+    let events = wait_event(&handle, Duration::from_secs(5), |event| {
+        matches!(event, WorkerEvent::AgentUpdated(_))
+    });
+    let updated = events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::AgentUpdated(agent) => Some(agent.clone()),
+            _ => None,
+        })
+        .expect("应收到 AgentUpdated");
+    assert_eq!(updated.avatar, new_avatar);
+    let body = transport
+        .json_body_for("/agents/a1")
+        .expect("PATCH /agents/a1 body");
+    assert_eq!(body["avatar"], new_avatar);
+    assert_eq!(body["name"], "Pod 助手");
+    assert!(
+        body.get("visibility").is_none(),
+        "未改动 visibility 时不得上送：{body}"
+    );
+    let urls = transport.urls();
+    assert_eq!(
+        urls.len(),
+        base + 2,
+        "PATCH + 自动 GET /agents：{:?}",
+        &urls[base..]
+    );
+    assert!(urls[base].ends_with("/agents/a1"));
+    assert!(urls[base + 1].ends_with("/agents"));
+    assert_eq!(transport.pending(), 0, "脚本响应应全部消费");
+    let _ = handle.shutdown();
 }

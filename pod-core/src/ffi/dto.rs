@@ -39,7 +39,7 @@ pub struct FfiAbiInfo {
     pub core_version: String,
     /// 协议版本（v4 = 4）。
     pub protocol_version: u32,
-    /// 导出面版本（日志/诊断用；M2 = 2，Backfill = 3）。
+    /// 导出面版本（日志/诊断用；当前 19 = SessionEnhancements；版本历史见 export.rs 的 FFI_INTERFACE_VERSION 注释）。
     pub interface_version: u32,
 }
 
@@ -264,6 +264,37 @@ pub struct FfiMessage {
     pub mentions: Vec<FfiMemberRef>,
     /// 引用消息 `messageId`（`m{n}`，可空）。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq（与 reply_to_id 成对；旧行可为 None）。
+    pub reply_to_seq: Option<i64>,
+}
+
+/// 历史引用只读上下文窗口（transient；不是本地消息行，不可 send/retry/markRead）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMessageContextWindow {
+    /// before∪after 去重、seq 升序的只读消息。
+    pub messages: Vec<FfiContextMessage>,
+    /// 是否在 before 页找到目标（false 时 messages 为空、不发 after）。
+    pub target_found: bool,
+    /// after 是否成功加载（false 且 target_found=true 表示非 auth after 失败 partial）。
+    pub after_loaded: bool,
+    /// 仅非 auth after 失败的稳定错误码；成功/目标缺失为 None。
+    pub after_error_code: Option<String>,
+}
+
+/// 只读上下文消息（无 row_id/client_msg_id/state；不得当作本地行）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiContextMessage {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub seq: i64,
+    pub at_ms: i64,
+    pub sender: FfiMessageSender,
+    pub text: String,
+    pub attachments: Vec<FfiAttachmentInfo>,
+    pub mentions: Vec<FfiMemberRef>,
+    pub is_mine: bool,
+    pub reply_to_id: Option<String>,
+    pub reply_to_seq: Option<i64>,
 }
 
 /// 消息分页（`messagesLatest` / `messagesBefore`）。
@@ -298,6 +329,67 @@ pub struct FfiBackfillResult {
     pub complete: bool,
 }
 
+/// 待 warm-start 的会话窗口状态（`WindowStateRow` 的 FFI 投影；列表内恒为 warm_pending）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPendingWarm {
+    /// 会话 id（`c{n}` / `g{n}`）。
+    pub conversation_id: String,
+    /// 进入 pending 时记录的 U = max(last_seq, MAX(seq))（host 只作提示，不自行重算）。
+    pub target_seq: i64,
+    /// 窗口 generation；迟到回包按它判 stale（host 不需要改它）。
+    pub generation: i64,
+    /// server retainedFromSeq（>0 才是服务端下界；0 → None）。
+    pub server_retained_from_seq: Option<i64>,
+    /// 服务端方向是否还有更早页：None = 未知（-1 哨兵）/ Some(false/true)。
+    pub remote_has_more: Option<bool>,
+    /// 该 window_state 行最近更新时间（毫秒）。
+    pub updated_at: i64,
+}
+
+/// `warmStartConversation` 结果（`WarmStartOutcome` 逐字段投影）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWarmStartOutcome {
+    /// 会话 id。
+    pub conversation_id: String,
+    /// 最新页返回的消息条数。
+    pub fetched: u32,
+    /// 实际写入/应用条数。
+    pub applied: u32,
+    /// 本页最小已确认 seq（空页 None）。
+    pub head_seq: Option<i64>,
+    /// 会话本地高水位 last_seq。
+    pub last_seq: i64,
+    /// 已结清连续水位 recv_seq（成功后由 core 原子更新）。
+    pub recv_seq: i64,
+    /// 已同步水位 synced_seq。
+    pub synced_seq: i64,
+    /// 本地可提供的最小连续 seq（成功时 = 实际 head−1 或空页 U）。
+    pub local_floor_seq: i64,
+    /// true = await 后 window_state/generation 已变，迟回包未写入；其余字段为 0/None 占位。
+    pub stale: bool,
+}
+
+/// `loadOlderMessages` 结果（`OlderHistoryOutcome` 逐字段投影；显式远端回源）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOlderHistoryOutcome {
+    /// 会话 id。
+    pub conversation_id: String,
+    /// 远端页返回的消息条数。
+    pub fetched: u32,
+    /// 实际写入/应用条数。
+    pub applied: u32,
+    /// 本页最小已确认 seq（空页 None）。
+    pub head_seq: Option<i64>,
+    /// 本页最大已确认 seq（空页 None）。
+    pub tail_seq: Option<i64>,
+    /// 成功下调后的本地可提供最小连续 seq。
+    pub local_floor_seq: i64,
+    /// 服务端 hasMore（远端独有的真值；不等于本地 MessagePage.has_more）。
+    pub server_has_more: bool,
+    /// 服务端 retainedFromSeq（服务端最小可取 seq；未知 None）。
+    pub retained_from_seq: Option<i64>,
+}
+
 /// 附件下载进度快照（interface 9；`FfiAttachmentDownload::progress` 返回值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAttachmentProgress {
@@ -320,6 +412,28 @@ pub struct FfiConversationMember {
     pub display_name: String,
     /// 头像（空串 → `None`）。
     pub avatar: Option<String>,
+    /// 加入时间（毫秒；群契约 §3 `members[].joinedAt`，默认 0）。
+    pub joined_at: i64,
+}
+
+/// 群设置完整快照（`Conversation.settings` 三字段；仅 group 的 `FfiConversationSummary.settings` 为 Some）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGroupSettings {
+    /// `owner_only` | `all_members`（一期只存）。
+    pub user_invite_policy: String,
+    /// 是否允许加自己的 agent。
+    pub agent_invite_enabled: bool,
+    /// 群级人数上限（一期固定 50；不是服务端硬上限）。
+    pub max_members: i64,
+}
+
+/// 群设置 patch（`PATCH /groups/{gid}/settings`；None = 不改该字段，不发送）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGroupSettingsPatch {
+    /// 新的 userInvitePolicy（None 不改）。
+    pub user_invite_policy: Option<String>,
+    /// 新的 agentInviteEnabled（None 不改）。
+    pub agent_invite_enabled: Option<bool>,
 }
 
 /// 会话摘要（`conversations` / `refreshConversations`；`read_seq` 由 core 游标补齐）。
@@ -353,6 +467,8 @@ pub struct FfiConversationSummary {
     pub updated_at: i64,
     /// 成员快照。
     pub members: Vec<FfiConversationMember>,
+    /// 群设置快照（仅 group Some，来源 `Conversation.settings`；DM/Pod/system 为 None）。
+    pub settings: Option<FfiGroupSettings>,
 }
 
 /// Agent 摘要（`AgentSummary` 的边界投影；`avatar` 空串归一为 `None`）。
@@ -445,6 +561,15 @@ pub enum FfiEvent {
     ConversationsChanged {
         /// 本次刷新覆盖的会话数。
         count: i64,
+    },
+    /// 本地会话偏好变化（pin/mute 成功；先于 ConversationsChanged 发）。
+    ConversationPreferenceChanged {
+        /// 协议会话 id。
+        conversation_id: String,
+        /// 置顶 token；None = 未置顶。
+        pinned_at: Option<i64>,
+        /// 免打扰标记。
+        muted: bool,
     },
     /// 新消息（本地乐观落库或同步新增；**完整消息**，M2 事件 v2）。
     MessageAppended {
@@ -572,5 +697,145 @@ pub enum FfiEvent {
         message: String,
     },
     /// 内核已停止（最终事件，之后不再投递；Kotlin 应结束轮询协程）。
+    /// 附件上传状态/进度更新（attachment-send-contract §5.4；interface 14）。
+    /// 状态切换必发；进度约 10Hz 节流；终态后不再发进度；失败后重试从 queued 重新开始。
+    AttachmentUploadUpdated {
+        /// 完整上传视图快照。
+        upload: FfiAttachmentUploadView,
+    },
     Shutdown,
+}
+
+// ---------------------------------------------------------------------------
+// 附件上传（attachment-send-contract §5.4；interface 14）
+// ---------------------------------------------------------------------------
+
+/// start_attachment_uploads 的单项请求：批量原子预检；source_path 仅本地读，不进 HTTP。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentUploadRequest {
+    /// 所属会话 id（c1/g1）。
+    pub conversation_id: String,
+    /// 本地 staging/源文件路径（宿主已复制/授权可读）。
+    pub source_path: String,
+    /// 展示/上传文件名（X-File-Name 来源；空则用 source_path 文件名）。
+    pub display_name: String,
+    /// 宿主已经知道的声明大小（可选；用于预检提示，实际上传 Content-Length 以文件元数据为准）。
+    pub declared_size: Option<u64>,
+}
+
+/// 上传项错误快照（映射服务端 code/本地 transport 错误；UI 按 code 分支）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentUploadError {
+    /// 稳定错误码（协议 code 或本地 upload_timeout/transport_read 等）。
+    pub code: String,
+    /// 可读说明（不直接展示给用户）。
+    pub message: String,
+    /// 是否可手动重试。
+    pub retryable: bool,
+    /// 429 全局暂停建议等待毫秒（其它错误 None）。
+    pub retry_after_ms: Option<i64>,
+}
+
+/// 上传项视图（完整快照；AttachmentUploadUpdated 与 start/retry 返回同形）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentUploadView {
+    /// 本 FfiCore 进程内唯一 upload id（u64；重启/登出不复用）。
+    pub upload_id: u64,
+    /// 所属会话 id。
+    pub conversation_id: String,
+    /// queued / uploading / ready / failed / cancelled / expired。
+    pub state: String,
+    /// 已写出字节（0..=total_bytes；单调；取消后不再变）。
+    pub bytes_sent: u64,
+    /// 文件总字节数。
+    pub total_bytes: u64,
+    /// Ready 时上传 200 的 chat attachment 元信息快照（file_id/name/size/mime；duration None）。
+    pub attachment: Option<FfiAttachmentInfo>,
+    /// Ready 的 pending 过期时间（毫秒；可空）。
+    pub expires_at_ms: Option<i64>,
+    /// failed 的错误快照。
+    pub error: Option<FfiAttachmentUploadError>,
+    /// 当前/最近一次 attempt（queued=等待中的 attempt；2026 第一版=1）。
+    pub attempt: u32,
+}
+
+/// 下载调度类别（interface 16；v0.1：Interactive / ChatAttach / DriveBulk）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDownloadClass {
+    /// 图片 Decode / 文本 Preview。
+    Interactive,
+    /// 聊天附件 Download / Save。
+    ChatAttach,
+    /// 网盘下载（1.1 预留）。
+    DriveBulk,
+}
+
+/// 下载订阅来源（interface 16）：决定 auto 水位与 QueueFull 语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDownloadOrigin {
+    /// 点击 Download/Save/Preview 或旧 API：受总 waiting cap，满则 Backpressure。
+    Explicit,
+    /// 可见图片自动 ensure_loaded→Decode：best-effort，超限 deferred/skip，不报错。
+    AutoPrefetch,
+}
+
+/// 上传限制快照（来自 /info.limits 或协议默认兜底）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentLimits {
+    /// 单文件上限（字节）。
+    pub file_max_bytes: u64,
+    /// 账号聊天附件配额（字节）。
+    pub attachment_quota_bytes: u64,
+    /// pending 附件 TTL（毫秒）。
+    pub attachment_pending_ttl_ms: u64,
+    /// 单条消息附件数上限。
+    pub max_attachments_per_message: u32,
+    /// false = 尚未从 /info 刷新，使用默认兜底；true = 服务端值。
+    pub from_server: bool,
+}
+
+/// 账号聊天附件配额用量（GET /attachments/usage 或 upload 200 的 usage）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentUsage {
+    /// 已用字节。
+    pub used_bytes: i64,
+    /// 配额字节。
+    pub quota_bytes: i64,
+    /// 文件数。
+    pub file_count: i64,
+}
+
+/// 附件清理预览分桶（interface 15；scope = older_than_7d / within_7d / all）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentCleanupBucket {
+    /// older_than_7d / within_7d / all。
+    pub scope: String,
+    /// 该 bucket 可清理文件数（server 权威）。
+    pub file_count: u64,
+    /// 该 bucket 可清理字节数（server 权威）。
+    pub bytes: u64,
+}
+
+/// GET /attachments/cleanup-preview 响应（interface 15）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentCleanupPreview {
+    /// serverNowMs - 7d；只透传，core/UI 不做日期计算。
+    pub cutoff_at: i64,
+    /// 固定顺序：older_than_7d, within_7d, all。
+    pub buckets: Vec<FfiAttachmentCleanupBucket>,
+    /// 最新 usage（与 attachmentUsage/refresh 同口径；随响应回写 core cache）。
+    pub usage: FfiAttachmentUsage,
+}
+
+/// POST /attachments/cleanup 响应（interface 15）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAttachmentCleanupResult {
+    /// 本次实际执行的范围 token。
+    pub scope: String,
+    /// 本次标删文件数（重复清理为 0）。
+    pub removed_files: u64,
+    /// 本次释放字节（重复清理为 0）。
+    pub removed_bytes: u64,
+    /// 最新 usage（与 attachmentUsage/refresh 同口径；随响应回写 core cache）。
+    pub usage: FfiAttachmentUsage,
 }

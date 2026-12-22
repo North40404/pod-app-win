@@ -283,7 +283,13 @@ impl Worker {
     /// 认证成功统一收尾（注册/登录/找回共用）：设备密钥落盘 → `Authenticated` → 状态 → SSE →
     /// 首次结构同步。`AuthOutcome.recovery_code` 只经 `Authenticated` 事件交给 UI 一次性模态。
     pub(super) fn complete_authentication(&mut self, auth: AuthInfo, mode: LoginMode) {
+        // 新认证代次：旧账号的上传项/下载调度/状态全部丢弃（epoch 递增，旧结果不会污染新会话）。
+        self.uploads.dispose();
+        self.downloads.dispose();
         self.logged_in = true;
+        self.reset_warm_start_state();
+        // H1 R6：登录成功只在这里 reset 一次，随后刷新 candidates → AuthSucceeded →（若在线）Online。
+        self.sync_auth_succeeded();
         // 设备密钥收尾（换账号删旧密钥 + 落盘 + 持久化状态）必须在 Authenticated 之前完成，
         // 保证 UI 进入主界面后读到的 `KeyStorage` 是本次登录的最终结果。
         self.after_authenticated(&auth, mode);
@@ -499,9 +505,13 @@ impl Worker {
 
     /// 登出：停同步 → 尽力 `POST /auth/logout` → 清 token（设备密钥保留）。
     pub(super) fn handle_logout(&mut self) {
+        // 登出：立即清空全部会话待发项/下载订阅，取消 queued/uploading/in-flight（旧 epoch 晚到结果丢弃）。
+        self.uploads.dispose();
+        self.downloads.dispose();
         // 本次 `LoggedOut` 由主动登出触发，不按「登录失效」处理。
         self.session_state = None;
         self.logged_in = false;
+        self.reset_warm_start_state();
         self.pending_refresh = false;
         self.stop_sse();
         {

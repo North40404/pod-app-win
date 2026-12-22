@@ -23,8 +23,22 @@ use std::time::Instant;
 use pod_core::net::SyncResponse;
 use pod_core::protocol::types::{ConversationListResponse, SendMessageResponse};
 use pod_core::runtime::core::SendAttempt;
+use pod_core::runtime::message_context::{MessageContextFetchOutcome, MessageContextHandle};
 
 use super::*;
+
+/// task-117：LoadMessageContext 整段 guard 预算。core fetch 最多两次串行 GET，
+/// 每次受 `HttpSettings.request_timeout`（默认 `DEFAULT_REQUEST_TIMEOUT` 30s）约束；
+/// 取 `max(command_timeout, 2×per_request + 2s)`，避免旧 10s guard 在 6s+5s 合法慢请求
+/// 完成前打断而丢弃 before 页（after 真超时会由 core 返回 AfterError → before-only partial）。
+pub(super) fn message_context_guard_budget(
+    command_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> Duration {
+    let per_request = request_timeout.unwrap_or(pod_core::config::DEFAULT_REQUEST_TIMEOUT);
+    let total = per_request + per_request + Duration::from_secs(2);
+    command_timeout.max(total)
+}
 
 /// 一次网络任务的最终回执（`guard` 包装：外为中断，内为业务结果）。
 pub(super) type Guarded<T> = Result<Result<T, CoreError>, Interrupt>;
@@ -64,6 +78,16 @@ pub(super) enum NetJobOutcome {
         kind: SendJobKind,
         client_msg_id: String,
         outcome: Guarded<SendMessageResponse>,
+    },
+    /// H5：窗口外引用上下文（锁外 fetch 完成回 worker 短锁 finish）。
+    MessageContext {
+        epoch: u64,
+        request_id: u64,
+        view_id: ConversationId,
+        target_message_id: String,
+        target_seq: i64,
+        handle: MessageContextHandle,
+        outcome: Guarded<MessageContextFetchOutcome>,
     },
     /// 已读上报的响应。
     MarkRead {
@@ -109,6 +133,23 @@ impl Worker {
                 read_seq,
                 outcome,
             } => self.apply_mark_read_outcome(epoch, request_id, view_id, read_seq, outcome),
+            NetJobOutcome::MessageContext {
+                epoch,
+                request_id,
+                view_id,
+                target_message_id,
+                target_seq,
+                handle,
+                outcome,
+            } => self.apply_message_context_outcome(
+                epoch,
+                request_id,
+                view_id,
+                target_message_id,
+                target_seq,
+                &handle,
+                outcome,
+            ),
         }
     }
 
@@ -126,6 +167,8 @@ impl Worker {
                 conversations.len()
             )),
         );
+        // H1：结构同步成功进入 Online：开 gate + RefreshSucceeded（promote deferred / 清 suppressed）。
+        self.sync_note_online(pod_core::runtime::SyncTrigger::RefreshSucceeded);
         self.send_conversations_snapshot();
         self.reset_sync_in_flight();
         self.pump_core_events();
@@ -167,6 +210,22 @@ impl Worker {
         match outcome {
             Err(interrupt) => self.finish_sync_interrupt(interrupt),
             Ok((sync_result, conversations_result)) => {
+                // 完整 `/conversations` 响应里的活跃 group（含本机隐藏）→ 联系人群聊栏过滤依据；
+                // 不用本地 hidden 判断（解散后 core 也只置 hidden，没有 deleted 字段）。
+                if let Ok(response) = &conversations_result
+                    && response.next_cursor.is_none()
+                {
+                    let ids: std::collections::HashSet<String> = response
+                        .conversations
+                        .iter()
+                        .filter(|conversation| {
+                            conversation.conversation_type
+                                == pod_core::protocol::types::ConversationType::Group
+                        })
+                        .map(|conversation| conversation.conversation_id.clone())
+                        .collect();
+                    self.active_group_ids = Some(ids);
+                }
                 let Some(core) = self.core.as_mut() else {
                     self.finish_sync_error("本地内核不可用".to_owned());
                     self.event_request_id = 0;
@@ -228,6 +287,145 @@ impl Worker {
                 outcome,
             });
         });
+    }
+
+    /// H5：LoadMessageContext begin → 独立 net task（fetch 不占 worker 主循环）→ 结果回主循环。
+    pub(super) fn handle_load_message_context(
+        &mut self,
+        view_id: ConversationId,
+        protocol_id: String,
+        target_message_id: String,
+        target_seq: i64,
+        limit: u32,
+    ) {
+        let begin = match self.core.as_ref() {
+            Some(core) => {
+                core.begin_message_context(&protocol_id, &target_message_id, target_seq, limit)
+            }
+            None => {
+                self.emit(WorkerEvent::MessageContextFailed {
+                    view_id,
+                    target_message_id,
+                    target_seq,
+                    error: "本地内核不可用".to_owned(),
+                });
+                return;
+            }
+        };
+        let handle = match begin {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.emit(WorkerEvent::MessageContextFailed {
+                    view_id,
+                    target_message_id,
+                    target_seq,
+                    error: format!("{error}"),
+                });
+                return;
+            }
+        };
+        let epoch = self.event_epoch;
+        let request_id = self.event_request_id;
+        // task-117：context 是 before+after 两个串行 GET（每请求最大 request_timeout，
+        // default 30s），不能沿用单次命令 10s 的整段 guard——否则合法慢 after 的 before
+        // 页会被 Interrupt::Timeout 整体丢弃。guard 预算 >= 2×单请求 + 2s slack。
+        let deadline = Instant::now()
+            + message_context_guard_budget(
+                self.config.command_timeout,
+                self.config.http.request_timeout,
+            );
+        let tx = self.net_tx.clone();
+        let signal = Arc::clone(&self.signal);
+        let poll = self.config.cancel_poll;
+        self.net.spawn(async move {
+            // fetch() 自身返回 MessageContextFetchOutcome；guard 只负责超时/取消/退出。
+            let outcome = guard(handle.fetch(), deadline, &signal, true, poll)
+                .await
+                .map(Ok::<MessageContextFetchOutcome, CoreError>);
+            let _ = tx.send(NetJobOutcome::MessageContext {
+                epoch,
+                request_id,
+                view_id,
+                target_message_id,
+                target_seq,
+                handle,
+                outcome,
+            });
+        });
+    }
+
+    /// H5：context fetch 回包 → 短锁 finish → MessageContextLoaded/Failed（不写 DB、
+    /// 不发普通事件；AuthRequired 例外由 core.finish 走 note_net_error 后 pump 转发）。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_message_context_outcome(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        view_id: ConversationId,
+        target_message_id: String,
+        target_seq: i64,
+        handle: &MessageContextHandle,
+        outcome: Guarded<MessageContextFetchOutcome>,
+    ) {
+        if epoch != self.signal.session_epoch() {
+            // 旧登录代次结果直接丢弃（不打开 jump、不发事件、不触发 401 清理）。
+            return;
+        }
+        self.event_epoch = epoch;
+        self.event_request_id = request_id;
+        let failure = |worker: &mut Worker, error: String| {
+            worker.emit(WorkerEvent::MessageContextFailed {
+                view_id,
+                target_message_id: target_message_id.clone(),
+                target_seq,
+                error,
+            });
+        };
+        let fetch_outcome = match outcome {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                failure(self, format!("{error}"));
+                self.event_request_id = 0;
+                return;
+            }
+            Err(interrupt) => {
+                failure(self, interrupt_text(interrupt, "加载引用原文"));
+                self.event_request_id = 0;
+                return;
+            }
+        };
+        let window = match self.core.as_mut() {
+            Some(core) => core.finish_message_context(handle, fetch_outcome),
+            None => Err(pod_core::error::CoreError::NotReady {
+                reason: "本地内核不可用".to_owned(),
+            }),
+        };
+        match window {
+            Ok(window) => {
+                // AuthRequired 已在 finish 内 note_net_error/发 Event::AuthRequired；
+                // 401 是 Err 分支（不是 target_found=true 的 partial）。
+                self.pump_core_events();
+                let messages = window
+                    .messages
+                    .iter()
+                    .map(crate::view::context_message)
+                    .collect();
+                self.emit(WorkerEvent::MessageContextLoaded {
+                    view_id,
+                    target_message_id,
+                    target_seq,
+                    messages,
+                    target_found: window.target_found,
+                    after_loaded: window.after_loaded,
+                    after_error_code: window.after_error_code,
+                });
+            }
+            Err(error) => {
+                self.pump_core_events();
+                failure(self, format!("{error}"));
+            }
+        }
+        self.event_request_id = 0;
     }
 
     fn apply_send_outcome(

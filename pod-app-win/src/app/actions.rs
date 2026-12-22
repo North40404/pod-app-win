@@ -7,6 +7,65 @@ use super::state::*;
 use super::worker_events::should_report_read;
 use super::*;
 
+/// task-58：发送前守卫的纯判定（`send_draft` 与守卫回归共用；旧分支顺序不变）。
+///
+/// - 空文本且没有 Ready 附件 → `NoOp`（点击发送静默 no-op，不写 notice）；
+/// - Pod系统 / 只读会话 → `Notice`（原提示）；
+/// - 附件门 `Blocked(reason)` → `Notice(reason)`（发送键仍可点，但由这里给原因）；
+/// - 已有在途发送 → `NoOp`（不重复入队，也不改 draft/seq）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendDraftDecision<'a> {
+    Proceed,
+    NoOp,
+    Notice(&'a str),
+}
+
+#[must_use]
+pub(super) fn send_draft_decision<'a>(
+    draft: &str,
+    ready_attachment_count: usize,
+    selected_is_pod_system: bool,
+    selected_is_read_only: bool,
+    gate_block_reason: Option<&'a str>,
+    send_in_flight: u32,
+) -> SendDraftDecision<'a> {
+    if draft.trim().is_empty() && ready_attachment_count == 0 {
+        return SendDraftDecision::NoOp;
+    }
+    if selected_is_pod_system {
+        return SendDraftDecision::Notice("「Pod系统」为只读本地通知，不可发送消息");
+    }
+    if selected_is_read_only {
+        return SendDraftDecision::Notice("该联系人已删除：历史消息保留，只读");
+    }
+    if let Some(reason) = gate_block_reason {
+        return SendDraftDecision::Notice(reason);
+    }
+    if send_in_flight > 0 {
+        return SendDraftDecision::NoOp;
+    }
+    SendDraftDecision::Proceed
+}
+
+/// task-115：transient quote jump 期间禁止任何 markRead（reducer 已抑制 effect，action 层再兜底）。
+#[must_use]
+pub(super) fn quote_jump_blocks_mark_read(quote_jump_active: bool) -> bool {
+    quote_jump_active
+}
+
+/// task-126：消息右键「复制文本」的纯动作（不含 UI 状态）：原文非空白才写系统剪贴板，
+/// 成功返回可见提示「已复制」。只写 `message.text` 原文（不含 quote 块 / sender / time）。
+pub(super) fn copy_message_text_action(
+    egui_ctx: &egui::Context,
+    text: &str,
+) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    egui_ctx.copy_text(text.to_owned());
+    Some("已复制")
+}
+
 impl PodApp {
     /// 启动自动登录（每个进程最多一次）：读 `settings.json` 会话记录 → 命令 worker 探测密钥。
     ///
@@ -67,7 +126,7 @@ impl PodApp {
 
     /// 保存会话记录到 `settings.json` v2（登录/注册/找回成功后；供下次启动自动登录）。
     ///
-    /// 账号 v2：只存 accountId/deviceId/serverUrl/nickname（无 username/设备名；
+    /// 账号 v2：只存 accountId/deviceId/serverUrl/nickname/avatar（无 username/设备名；
     /// 设备名是服务端权威，显示缓存另存 `UiSettings.device_name`）。
     pub(super) fn save_session(&mut self, auth: &AuthInfo, submitted_server: &str) {
         let record = SessionRecord::from_fields(
@@ -75,6 +134,7 @@ impl PodApp {
             &auth.device_id,
             submitted_server,
             &auth.nickname,
+            &auth.avatar,
         );
         self.ui_settings.session = record.sanitized();
         if let Some(session) = &self.ui_settings.session {
@@ -254,6 +314,7 @@ impl PodApp {
         self.screen = Screen::Shell;
         self.selected = None;
         self.conversations.clear();
+        self.contact_groups.clear();
         self.core_meta.clear();
         self.reported_read.clear();
         self.history.clear();
@@ -271,6 +332,13 @@ impl PodApp {
         self.pod_system.clear();
         self.device_request_popup = None;
         self.device_request_busy = false;
+        self.profile_page = None;
+        self.avatar_crop = None;
+        self.profile_update_request = None;
+        self.group_create = None;
+        self.group_info_page = None;
+        self.group_dissolve_confirm = None;
+        self.group_remove_confirm = None;
         self.sync_error = None;
         self.last_sync_at = 0.0;
         // 「Pod系统」是登录后的普通（只读）会话：空态也先出现，待 TrustState/事件填充。
@@ -337,11 +405,17 @@ impl PodApp {
         // 新设备入网等待态不跨账号/会话保留（重新登录后不会沿用旧指纹）。
         self.enrollment_wait = None;
         self.conversations.clear();
+        self.contact_groups.clear();
         self.core_meta.clear();
         self.reported_read.clear();
         self.history.clear();
         self.selected = None;
         self.draft.clear();
+        // 待发附件只在本次登录内存中：登出/换服/失效立即清空，不恢复。
+        self.attachment_uploads = Default::default();
+        self.attachment_cleanup = None;
+        self.attachment_picker = None;
+        self.attachment_clipboard_probe = None;
         self.connected = false;
         self.conn_state = ConnState::Idle;
         self.connection = "未连接".to_owned();
@@ -362,6 +436,13 @@ impl PodApp {
         self.agents_requested_at = 0.0;
         self.agent_create = None;
         self.agent_edit = None;
+        self.profile_page = None;
+        self.avatar_crop = None;
+        self.profile_update_request = None;
+        self.group_create = None;
+        self.group_info_page = None;
+        self.group_dissolve_confirm = None;
+        self.group_remove_confirm = None;
         self.cache_clear_pending = false;
         // M4：信任设备/只读会话/「Pod系统」通知与弹窗属于账号会话数据，登出即清。
         self.trust_devices.clear();
@@ -380,6 +461,9 @@ impl PodApp {
         // 附件 UI 状态/纹理与查看器属于账号会话视图：登出即清（不跨账号残留）。
         attachments::reset();
         self.viewer = None;
+        // H2：登出/登录失效/清空本机数据是 NotificationGate 的 Reset 边界（清 dedupe/throttle）；
+        // 关闭通知开关/权限或 notifications_ready false→true 不 reset。
+        self.notification_gate.reset();
         // 重新登录后等首次同步完成（Online）再恢复通知（§6.2）。
         self.notifications_ready = false;
     }
@@ -401,10 +485,11 @@ impl PodApp {
         });
     }
 
-    /// 请求加载更早一页（聊天页上滑触发；真实模式）。
+    /// 请求加载更早一页（聊天页**用户上滑**触发；真实模式）。
     ///
     /// `beforeSeq` = 窗口最小已确认 `seq`；去重由 [`HistoryPager`] 保证（同一会话只有一页在途）。
-    /// 返回是否真正入队（`false` = 无更早/在途/未装载/worker 不可用）。
+    /// 本地还有更早时走纯本地 `messages_before`；本地 `has_more=false` 后才走显式远端
+    /// `load_older_messages`。返回是否真正入队（`false` = 无更早/在途/未装载/worker 不可用）。
     pub fn load_earlier_messages(&mut self, conversation_id: ConversationId) -> bool {
         if self.demo_mode {
             return false;
@@ -419,24 +504,47 @@ impl PodApp {
             .map_or(0, |conversation| {
                 history::oldest_confirmed_seq(&conversation.messages)
             });
-        let Some(request) = self.history.request(conversation_id, oldest) else {
+        if let Some(request) = self.history.request(conversation_id, oldest) {
+            let queued = self.enqueue(UiCommand::LoadEarlierMessages {
+                view_id: conversation_id,
+                protocol_id: meta.protocol_id,
+                before_seq: request.before_seq,
+                limit: request.limit,
+            });
+            if !queued {
+                self.history.fail(conversation_id, request.before_seq);
+            }
+            return queued;
+        }
+        let Some(request) = self.history.request_remote(conversation_id, oldest) else {
             return false;
         };
-        let queued = self.enqueue(UiCommand::LoadEarlierMessages {
+        let queued = self.enqueue(UiCommand::LoadOlderMessages {
             view_id: conversation_id,
             protocol_id: meta.protocol_id,
             before_seq: request.before_seq,
             limit: request.limit,
         });
         if !queued {
-            self.history.fail(conversation_id, request.before_seq);
+            self.history
+                .fail_remote(conversation_id, request.before_seq);
         }
         queued
     }
 
     /// 选中会话（列表点击）：装载消息窗口并上报已读。
     pub fn select_conversation(&mut self, id: ConversationId) {
+        // 从会话列表点选另一个会话时，关闭仍在查看的群聊信息子页。
+        self.group_info_page = None;
+        self.group_remove_confirm = None;
         self.selected = Some(id);
+        // H5：切换会话清引用选择/临时 jump/缓存/本地高亮（不把上一会话的 transient 带入）。
+        self.quote_target = None;
+        self.quote_jump = None;
+        self.quote_cache.clear();
+        self.highlight_message_seq = None;
+        self.highlight_until = 0.0;
+        self.preference_in_flight = false;
         // 草稿按会话持久化为 P2-C 待办（`desktop/02` §7.7），本版直接清空。
         self.draft.clear();
         if id == pod_system::POD_SYSTEM_VIEW_ID {
@@ -449,11 +557,212 @@ impl PodApp {
         self.mark_read_selected();
     }
 
+    /// task-126：消息右键「复制文本」→ 写系统剪贴板 + 可见提示「已复制」。
+    /// 只读 DM / 失败行 / transient quote jump 也走此只读动作；不依赖引用权限。
+    pub fn copy_message_text(&mut self, text: &str) {
+        let Some(notice) = copy_message_text_action(&self.egui_ctx, text) else {
+            return;
+        };
+        let now = self.frame_time;
+        self.set_notice(notice, now);
+    }
+
+    /// H5：聊天页「引用」右键/预览入口（当前会话非只读/非 PodSystem 才允许）。
+    pub fn quote_message(&mut self, target: crate::quote::QuoteTarget) {
+        if self.selected_is_pod_system() || self.selected_is_read_only() {
+            return;
+        }
+        self.quote_target = Some(target);
+    }
+
+    /// H5：取消输入区引用预览（不发送）。
+    pub fn cancel_quote(&mut self) {
+        self.quote_target = None;
+    }
+
+    /// H5：设置/取消置顶（菜单唯一入口；不等本地重排，成功由 core pref→快照刷新）。
+    pub fn set_selected_conversation_pinned(&mut self, pinned: bool) {
+        if self.selected_is_pod_system() || self.preference_in_flight {
+            return;
+        }
+        let Some(view_id) = self.selected else {
+            return;
+        };
+        if self.demo_mode {
+            if let Some(conversation) = self
+                .conversations
+                .iter_mut()
+                .find(|conversation| conversation.id == view_id)
+            {
+                conversation.pinned_at = pinned.then(wall_now_ms);
+            }
+            return;
+        }
+        let Some(meta) = self.core_meta.get(&view_id).cloned() else {
+            self.set_notice("会话未登记：无法设置置顶", self.frame_time);
+            return;
+        };
+        let queued = self.enqueue(UiCommand::SetConversationPinned {
+            view_id,
+            protocol_id: meta.protocol_id,
+            pinned,
+            at_ms: wall_now_ms(),
+        });
+        if queued {
+            self.preference_in_flight = true;
+        } else {
+            self.set_notice("本地数据服务不可用：无法设置置顶", self.frame_time);
+        }
+    }
+
+    /// H5：设置/取消免打扰。Windows 按 Q-ENH-01 不 cancel 已显示 toast；只保证 core 事件
+    /// 更新 CoreMeta.muted 后 H2 gate 对新消息返回 None（未读仍保留）。
+    pub fn set_selected_conversation_muted(&mut self, muted: bool) {
+        if self.selected_is_pod_system() || self.preference_in_flight {
+            return;
+        }
+        let Some(view_id) = self.selected else {
+            return;
+        };
+        if self.demo_mode {
+            if let Some(conversation) = self
+                .conversations
+                .iter_mut()
+                .find(|conversation| conversation.id == view_id)
+            {
+                conversation.muted = muted;
+            }
+            return;
+        }
+        let Some(meta) = self.core_meta.get(&view_id).cloned() else {
+            self.set_notice("会话未登记：无法设置免打扰", self.frame_time);
+            return;
+        };
+        let queued = self.enqueue(UiCommand::SetConversationMuted {
+            view_id,
+            protocol_id: meta.protocol_id,
+            muted,
+        });
+        if queued {
+            self.preference_in_flight = true;
+        } else {
+            self.set_notice("本地数据服务不可用：无法设置免打扰", self.frame_time);
+        }
+    }
+
+    /// H5：点击主窗口引用块 → 本地命中零网络滚动/高亮；窗口外走只读 target window。
+    pub fn jump_to_quote(&mut self, target: &crate::quote::QuoteTarget) {
+        let Some(view_id) = self.selected else {
+            return;
+        };
+        if view_id == pod_system::POD_SYSTEM_VIEW_ID {
+            return;
+        }
+        let local = self
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == view_id)
+            .and_then(|conversation| {
+                conversation
+                    .messages
+                    .iter()
+                    .find(|message| {
+                        message.message_id.as_deref() == Some(target.message_id.as_str())
+                            && (target.seq <= 0 || message.seq == target.seq)
+                            && message.delivery == demo::DeliveryState::Synced
+                            && message.role != demo::Role::System
+                            && message.seq > 0
+                    })
+                    .map(|message| message.seq)
+            });
+        if let Some(seq) = local {
+            self.highlight_message_seq = Some(seq);
+            self.highlight_until = self.frame_time + 2.0;
+            self.chat_list.scroll_to_message(view_id, seq);
+            return;
+        }
+        if target.seq <= 0 {
+            self.set_notice("引用原文不可用", self.frame_time);
+            return;
+        }
+        let Some(meta) = self.core_meta.get(&view_id).cloned() else {
+            self.set_notice("引用原文加载失败：会话未登记", self.frame_time);
+            return;
+        };
+        self.quote_jump = Some(crate::quote::QuoteJump {
+            view_id,
+            target_message_id: target.message_id.clone(),
+            target_seq: target.seq,
+            loading: true,
+            messages: Vec::new(),
+            target_found: false,
+            after_loaded: false,
+            after_error_code: None,
+            error: None,
+        });
+        let queued = self.enqueue(UiCommand::LoadMessageContext {
+            view_id,
+            protocol_id: meta.protocol_id,
+            target_message_id: target.message_id.clone(),
+            target_seq: target.seq,
+            limit: 50,
+        });
+        if !queued {
+            self.quote_jump = None;
+            self.set_notice("引用原文加载失败：本地数据服务不可用", self.frame_time);
+        }
+    }
+
+    /// H5：after 非 auth 失败 partial 后的显式「重试」（重新同一请求；不自动链式翻页）。
+    pub fn retry_quote_jump(&mut self) {
+        let Some(jump) = self.quote_jump.clone() else {
+            return;
+        };
+        if jump.loading {
+            return;
+        }
+        let Some(meta) = self.core_meta.get(&jump.view_id).cloned() else {
+            self.set_notice("引用原文加载失败：会话未登记", self.frame_time);
+            return;
+        };
+        if let Some(active) = self.quote_jump.as_mut() {
+            active.loading = true;
+            active.error = None;
+        }
+        let queued = self.enqueue(UiCommand::LoadMessageContext {
+            view_id: jump.view_id,
+            protocol_id: meta.protocol_id,
+            target_message_id: jump.target_message_id.clone(),
+            target_seq: jump.target_seq,
+            limit: 50,
+        });
+        if !queued {
+            if let Some(active) = self.quote_jump.as_mut() {
+                active.loading = false;
+            }
+            self.set_notice("引用原文加载失败：本地数据服务不可用", self.frame_time);
+        }
+    }
+
+    /// H5：临时引用窗口「回最新/返回」→ 清 jump+高亮并重载主窗口最新页（不合并临时消息）。
+    pub fn return_from_quote_jump(&mut self) {
+        self.quote_jump = None;
+        self.highlight_message_seq = None;
+        self.highlight_until = 0.0;
+        if let Some(view_id) = self.selected {
+            self.load_messages(view_id);
+        }
+    }
+
     /// 上报选中会话已读（`Command::MarkRead` 本地推进 + 在线时上报服务端）。
     ///
     /// 只在新 `seq` 超过当前 claim 时上报；同一 seq 在途的重复选择不再入队第二份回执
     /// （失败回执会回滚 claim，下次会话快照会重新触发）。
     pub fn mark_read_selected(&mut self) {
+        // task-115：transient quote jump 是只读窗口，任何残留 effect/调用都不得推进已读。
+        if quote_jump_blocks_mark_read(self.quote_jump.is_some()) {
+            return;
+        }
         let Some(view_id) = self.selected else {
             return;
         };
@@ -543,6 +852,10 @@ impl PodApp {
         let Some(confirm) = self.clear_chat_confirm.take() else {
             return;
         };
+        let clear_view = match &confirm {
+            ClearChatConfirm::Conversation { view_id, .. } => Some(*view_id),
+            ClearChatConfirm::All => None,
+        };
         let command = match confirm {
             ClearChatConfirm::Conversation {
                 view_id,
@@ -553,27 +866,60 @@ impl PodApp {
             },
             ClearChatConfirm::All => UiCommand::ClearAllConversationMessages,
         };
-        if !self.enqueue(command) {
+        if self.enqueue(command) {
+            // H5：清空当前会话/全部时清引用选择、jump、缓存与高亮（主窗口）。
+            self.quote_target = None;
+            if let Some(view_id) = clear_view {
+                if self.selected == Some(view_id) {
+                    self.quote_jump = None;
+                    self.highlight_message_seq = None;
+                    self.highlight_until = 0.0;
+                }
+                self.quote_cache.retain(|(cid, _), _| *cid != view_id);
+            } else {
+                self.quote_jump = None;
+                self.quote_cache.clear();
+                self.highlight_message_seq = None;
+                self.highlight_until = 0.0;
+            }
+        } else {
             let now = self.frame_time;
             self.set_notice("本地数据服务不可用：无法清空聊天记录", now);
         }
     }
 
     /// 发送当前输入框内容（乐观行 → 后台结算；失败可重试）。
+    ///
+    /// 附件发送门：有未就绪/失败/过期项时禁发并说明；全部 Ready 才带上传 200 快照
+    /// 按选择顺序发 `SendWithAttachments`；纯文本仍走旧 `UiCommand::Send` 不变。
     pub fn send_draft(&mut self, now: f64) {
         let text = self.draft.trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        if self.selected_is_pod_system() {
-            self.set_notice("「Pod系统」为只读本地通知，不可发送消息", now);
-            return;
-        }
-        if self.selected_is_read_only() {
-            self.set_notice("该联系人已删除：历史消息保留，只读", now);
-            return;
+        let attachment_items = self.selected_attachment_items();
+        let gate = crate::attachment_send::attachment_send_gate(
+            &attachment_items,
+            crate::app::wall_now_ms(),
+        );
+        let attachments = gate.ready_attachments().to_vec();
+        match send_draft_decision(
+            &text,
+            attachments.len(),
+            self.selected_is_pod_system(),
+            self.selected_is_read_only(),
+            gate.block_reason(),
+            self.send_in_flight,
+        ) {
+            SendDraftDecision::Proceed => {}
+            SendDraftDecision::NoOp => return,
+            SendDraftDecision::Notice(reason) => {
+                self.set_notice(reason.to_owned(), now);
+                return;
+            }
         }
         if self.demo_mode {
+            if !attachments.is_empty() {
+                self.set_notice("演示模式不支持附件发送", now);
+                return;
+            }
             self.send_demo_message(text, now);
             return;
         }
@@ -584,19 +930,54 @@ impl PodApp {
             self.set_notice("会话未登记（等待结构同步）", now);
             return;
         };
+        // H5：引用目标在入队时快照为 messageId（text-only 与附件路径都传）；发送命令
+        // 入队后清空预览（失败行仍由 core 持久 pointer 保留引用块；重试复用 row pointer）。
+        let reply_to_message_id = self
+            .quote_target
+            .as_ref()
+            .map(|target| target.message_id.clone())
+            .filter(|id| !id.trim().is_empty());
         self.send_seq += 1;
         let client_msg_id = format!("cm-{}-{}", wall_now_ms(), self.send_seq);
         let at_ms = wall_now_ms();
-        let command = UiCommand::Send {
-            view_id,
-            protocol_id: meta.protocol_id,
-            text,
-            client_msg_id,
-            at_ms,
+        let (command, upload_ids) = if attachments.is_empty() {
+            (
+                UiCommand::Send {
+                    view_id,
+                    protocol_id: meta.protocol_id,
+                    text,
+                    client_msg_id,
+                    at_ms,
+                    reply_to_message_id: reply_to_message_id.clone(),
+                },
+                Vec::new(),
+            )
+        } else {
+            let upload_ids: Vec<u64> = attachment_items.iter().map(|item| item.upload_id).collect();
+            (
+                UiCommand::SendWithAttachments {
+                    view_id,
+                    protocol_id: meta.protocol_id,
+                    text,
+                    client_msg_id,
+                    at_ms,
+                    upload_ids: upload_ids.clone(),
+                    reply_to_message_id: reply_to_message_id.clone(),
+                },
+                upload_ids,
+            )
         };
         if self.enqueue(command) {
             self.send_in_flight = self.send_in_flight.saturating_add(1);
             self.draft.clear();
+            self.quote_target = None;
+            if !upload_ids.is_empty() {
+                // 与旧 send_draft 的「入队即清」一致：待发条立即清；worker 本地准备失败会重推
+                // 权威快照恢复，发送失败也不回填草稿、不重新上传（本地行/重试链留 refs）。
+                self.attachment_uploads
+                    .items
+                    .retain(|item| !upload_ids.contains(&item.upload_id));
+            }
         }
     }
 
@@ -606,15 +987,23 @@ impl PodApp {
             return;
         };
         self.send_count = self.send_count.saturating_add(1);
-        let message = demo::Message::local(text);
+        let mut message = demo::Message::local(text);
+        // 演示模式也沿用同一引用 pointer/quote 块；真实模式 core local resolver 负责双字段。
+        if let Some(target) = self.quote_target.clone() {
+            message.reply_to_id = Some(target.message_id);
+            message.reply_to_seq = (target.seq > 0).then_some(target.seq);
+        }
         if let Some(conversation) = self
             .conversations
             .iter_mut()
             .find(|conversation| conversation.id == id)
         {
             conversation.append_demo(message);
+            let cache = self.quote_cache.clone();
+            crate::quote::enrich_quotes(&mut conversation.messages, id, &cache);
         }
         self.draft.clear();
+        self.quote_target = None;
         self.set_notice("已发送（本地演示，--demo 模式不联网）", now);
     }
 
@@ -777,6 +1166,19 @@ impl PodApp {
 
     /// 切一级导航（`desktop/01` §3.1：切一级导航 = 回该导航根页，浮层与路由栈清空）。
     pub fn set_nav(&mut self, section: NavSection) {
+        // 资料页是设置/联系人入口的子页面：切一级导航（或再点当前导航）先回根页。
+        if self.profile_page.is_some() {
+            self.close_profile_page();
+            if self.nav == section {
+                return;
+            }
+        }
+        if self.group_info_page.is_some() {
+            self.close_group_info();
+            if self.nav == section {
+                return;
+            }
+        }
         if self.nav == section {
             // 再点一次「动态」= 手动刷新本地列表（首次启动后列表可能尚未拉取）。
             if section == NavSection::Moments {
@@ -894,7 +1296,13 @@ impl PodApp {
         ctx: &egui::Context,
         phase: input::DispatchPhase,
     ) {
-        let dialog_open = self.dialog_open();
+        let dialog_open = self.dialog_open()
+            || self.profile_page.is_some()
+            || self.avatar_crop.is_some()
+            || self.group_create.is_some()
+            || self.group_dissolve_confirm.is_some()
+            || self.group_remove_confirm.is_some()
+            || self.group_info_page.is_some();
         let action = match phase {
             input::DispatchPhase::BeforeUi => {
                 self.keymap.resolve_dialog_or_global(ctx, dialog_open)
@@ -925,7 +1333,8 @@ impl PodApp {
             input::UiAction::SendMessage => {
                 // 与 1.0.0-rc3 一致的发送前置条件（输入框焦点/IME 已由动作层上下文保证）；
                 // 实际发送仍走 `send_draft`（trim/演示模式/鉴权等原有分支）。
-                if can_send_draft(&self.draft, self.send_in_flight) {
+                let gate = self.selected_attachment_gate(crate::app::wall_now_ms());
+                if gate.can_send(&self.draft, self.send_in_flight) {
                     let now = self.frame_time;
                     self.send_draft(now);
                 }

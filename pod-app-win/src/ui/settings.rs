@@ -30,7 +30,11 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::app::{ClearLocalDataDialog, DeviceRenameDialog, PodApp, device_name_display};
+use crate::app::{
+    AttachmentCleanupDialog, AttachmentCleanupPhase, AttachmentCleanupScope, ClearLocalDataDialog,
+    DeviceRenameDialog, PodApp, attachment_cleanup_usage_line, device_name_display,
+};
+use crate::attachment_send::format_bytes;
 use crate::input;
 use crate::layout::WindowSizePreset;
 use crate::theme::ThemeTokens;
@@ -59,6 +63,8 @@ enum SettingsAction {
     ApplyWindowSizePreset(WindowSizePreset),
     /// 恢复默认布局（窗口 1100×720 居中 + 会话列表宽度 260）。
     ResetLayout,
+    /// 打开用户资料页（头像 / 昵称 / 只读账号 ID）。
+    OpenProfile,
     /// 登出。
     Logout,
     /// 复制设备 ID。
@@ -87,6 +93,8 @@ enum SettingsAction {
     ChangeDownloadDir,
     /// 恢复默认下载目录（`Download\Pod`）。
     ResetDownloadDir,
+    /// 打开「清理服务器附件」弹窗（先拉 server preview）。
+    OpenAttachmentCleanup,
     /// 打开「清空所有聊天记录」二次确认（仅本机消息/预览/未读 + 上报全部已读）。
     RequestClearAllChats,
     /// 刷新信任设备/pending 列表。
@@ -122,6 +130,10 @@ struct SettingsSnapshot {
     /// 是否使用了自定义下载目录（控制「恢复默认」是否可点）。
     download_dir_custom: bool,
     cache_clear_pending: bool,
+    /// 设置→文件与缓存→服务器附件：`已用 X / 配额 Y`（usage 含 pending，未读到 quota 显示占位）。
+    server_attachments_usage: String,
+    /// 清理服务器附件入口是否可用（需已登录 + 内核就绪 + 非演示）。
+    server_attachments_enabled: bool,
     demo_mode: bool,
     authenticated: bool,
     connection: String,
@@ -232,6 +244,8 @@ impl SettingsSnapshot {
             download_dir: app.effective_download_dir().display().to_string(),
             download_dir_custom: app.ui_settings.download_dir.is_some(),
             cache_clear_pending: app.cache_clear_pending,
+            server_attachments_usage: attachment_cleanup_usage_line(&app.attachment_uploads.usage),
+            server_attachments_enabled: app.authenticated() && app.core_ready() && !app.demo_mode,
             demo_mode: app.demo_mode,
             authenticated: app.authenticated(),
             connection: app.connection.clone(),
@@ -300,6 +314,30 @@ fn settings_sections(
 
     // ---------------------------------------------------------------- 账号与设备
     section_title(ui, theme, "账号与设备");
+    action = action.or(action_row(ui, theme, |ui| {
+        let mut clicked = None;
+        if ui
+            .add_enabled(
+                snapshot.authenticated,
+                buttons::button(
+                    theme,
+                    ButtonKind::Secondary,
+                    ButtonSize::Regular,
+                    "用户资料",
+                ),
+            )
+            .on_hover_text("查看账号 ID，修改头像与昵称")
+            .clicked()
+        {
+            clicked = Some(SettingsAction::OpenProfile);
+        }
+        ui.label(
+            RichText::new("编辑头像与昵称；账号 ID 只读。")
+                .size(theme.font_small())
+                .color(theme.colors.muted),
+        );
+        clicked
+    }));
     info_row(ui, theme, "服务器", &snapshot.server_line);
     // 账号 v2（S4 §2.3）：本人设置页是唯一展示完整 accountId 的地方（可复制、用于加好友）。
     info_row(
@@ -881,6 +919,41 @@ fn settings_sections(
         clicked
     }));
 
+    // ---------------------------------------------------------------- 服务器附件
+    section_title(ui, theme, "服务器附件");
+    info_row(
+        ui,
+        theme,
+        "服务器附件用量",
+        &snapshot.server_attachments_usage,
+    );
+    action = action.or(action_row(ui, theme, |ui| {
+        let mut clicked = None;
+        if ui
+            .add_enabled(
+                snapshot.server_attachments_enabled,
+                buttons::button(
+                    theme,
+                    ButtonKind::Secondary,
+                    ButtonSize::Regular,
+                    "清理服务器附件…",
+                ),
+            )
+            .on_hover_text("查看可清理范围并清理已发送的服务器附件（不含上传中/待发）")
+            .clicked()
+        {
+            clicked = Some(SettingsAction::OpenAttachmentCleanup);
+        }
+        ui.label(
+            RichText::new(
+                "只清理已发送附件（不含上传中/待发）。清理不可恢复且所有设备生效；本地已下载缓存不受影响。",
+            )
+            .size(theme.font_small())
+            .color(theme.colors.muted),
+        );
+        clicked
+    }));
+
     // ---------------------------------------------------------------- 诊断
     section_title(ui, theme, "诊断");
     action = action.or(action_row(ui, theme, |ui| {
@@ -1247,6 +1320,7 @@ fn apply_action(app: &mut PodApp, action: SettingsAction) {
         SettingsAction::CloseBehavior(behavior) => app.set_close_behavior(behavior),
         SettingsAction::ApplyWindowSizePreset(preset) => app.request_window_size_preset(preset),
         SettingsAction::ResetLayout => app.reset_layout_defaults(),
+        SettingsAction::OpenProfile => app.open_profile_page(),
         SettingsAction::Logout => {
             let now = app.frame_time;
             app.logout(now);
@@ -1264,6 +1338,7 @@ fn apply_action(app: &mut PodApp, action: SettingsAction) {
         SettingsAction::ConfirmClearCache => app.confirm_clear_cache(),
         SettingsAction::ChangeDownloadDir => app.change_download_dir(),
         SettingsAction::ResetDownloadDir => app.reset_download_dir(),
+        SettingsAction::OpenAttachmentCleanup => app.start_attachment_cleanup_preview(),
         SettingsAction::RequestClearAllChats => app.request_clear_all_chats(),
         SettingsAction::RefreshTrust => app.refresh_trust(),
         SettingsAction::ApproveDeviceRequest(request_id) => {
@@ -1529,6 +1604,241 @@ fn manual_refresh_toggle(
             .color(theme.colors.muted),
     );
     clicked
+}
+
+/// 「清理服务器附件」弹窗本帧动作（绘制结束后由 [`attachment_cleanup_modal`] 应用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentCleanupDialogAction {
+    /// 取消/Esc：关闭弹窗，丢弃内存 preview（无副作用）。
+    Close,
+    /// 二次确认的取消/Esc：回到范围选择（无副作用）。
+    BackToSelection,
+    /// preview 失败后重试：重新拉 server preview。
+    RetryPreview,
+    /// 「清理…」→ 进入普通二次确认（仅 count>0 时可达）。
+    RequestConfirmation,
+    /// 「确认清理」→ 入队 cleanup（置 Submitting，防双击）。
+    SubmitCleanup,
+    /// cleanup 失败后的「重试」→ 按同 scope 再提交。
+    RetryCleanup,
+}
+
+/// 清理服务器附件弹窗（逻辑与绘制分离：无头单测直接调本函数；副作用由 app 包装执行）。
+///
+/// 流程：LoadingPreview → Selecting（默认 7 天外）→ Confirming（普通二次确认）→ Submitting；
+/// preview/cleanup 失败进入内显错误（重试/取消）；改 scope 只读 server preview bucket，
+/// 不在客户端做任何日期/字节分桶。
+fn attachment_cleanup_dialog(
+    ctx: &egui::Context,
+    theme: &ThemeTokens,
+    dialog: &mut AttachmentCleanupDialog,
+) -> Option<AttachmentCleanupDialogAction> {
+    let phase = dialog.phase.clone();
+    match phase {
+        AttachmentCleanupPhase::LoadingPreview => {
+            let outcome = ModalFrame::new("pod_attachment_cleanup_modal", "清理服务器附件")
+                .confirm_label("取消")
+                .no_cancel()
+                .show(ctx, theme, |ui, _controls| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在获取可清理附件…")
+                                .size(theme.font_body())
+                                .color(theme.colors.text),
+                        );
+                    });
+                });
+            if outcome.closed || outcome.buttons.confirm_clicked() {
+                Some(AttachmentCleanupDialogAction::Close)
+            } else {
+                None
+            }
+        }
+        AttachmentCleanupPhase::PreviewError(message) => {
+            let outcome = ModalFrame::new("pod_attachment_cleanup_modal", "清理服务器附件")
+                .confirm_label("重试")
+                .confirm_style(ActionStyle::Accent)
+                .show(ctx, theme, |ui, _controls| {
+                    ui.label(
+                        RichText::new("获取清理预览失败。")
+                            .size(theme.font_body())
+                            .color(theme.colors.text),
+                    );
+                    error_label(ui, theme, &message);
+                });
+            if outcome.closed || outcome.buttons.cancel_clicked() {
+                Some(AttachmentCleanupDialogAction::Close)
+            } else if outcome.buttons.confirm_clicked() {
+                Some(AttachmentCleanupDialogAction::RetryPreview)
+            } else {
+                None
+            }
+        }
+        AttachmentCleanupPhase::Selecting => {
+            let initial_amount = dialog.selected_bucket();
+            let outcome = ModalFrame::new("pod_attachment_cleanup_modal", "清理服务器附件")
+                .confirm_label("清理…")
+                .confirm_style(ActionStyle::Accent)
+                .confirm_enabled(initial_amount.file_count > 0)
+                .show(ctx, theme, |ui, controls| {
+                    ui.label(
+                        RichText::new("只清理已发送附件（不含上传中/待发）")
+                            .size(theme.font_small())
+                            .color(theme.colors.muted),
+                    );
+                    ui.add_space(theme.sizes.space_s);
+                    let scope_combo = egui::ComboBox::from_label("清理范围")
+                        .selected_text(dialog.scope.label())
+                        .show_ui(ui, |ui| {
+                            for scope in AttachmentCleanupScope::ALL {
+                                ui.selectable_value(&mut dialog.scope, scope, scope.label());
+                            }
+                        });
+                    scope_combo.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "清理范围")
+                    });
+                    let amount = dialog.selected_bucket();
+                    ui.add_space(theme.sizes.space_s);
+                    ui.label(
+                        RichText::new(format!(
+                            "将清理 {} 个附件，释放 {}",
+                            amount.file_count,
+                            format_bytes(amount.bytes)
+                        ))
+                        .size(theme.font_body())
+                        .color(theme.colors.text),
+                    );
+                    if amount.file_count == 0 {
+                        ui.label(
+                            RichText::new("该范围没有可清理的附件。")
+                                .size(theme.font_small())
+                                .color(theme.colors.muted),
+                        );
+                    }
+                    controls.confirm_enabled = amount.file_count > 0;
+                    ui.add_space(theme.sizes.space_xs);
+                    ui.label(
+                        RichText::new("清理不可恢复，且所有设备生效；旧消息仍保留原附件卡。")
+                            .size(theme.font_small())
+                            .color(theme.colors.muted),
+                    );
+                });
+            if outcome.closed || outcome.buttons.cancel_clicked() {
+                Some(AttachmentCleanupDialogAction::Close)
+            } else if outcome.buttons.confirm_clicked() && dialog.selected_bucket().file_count > 0 {
+                Some(AttachmentCleanupDialogAction::RequestConfirmation)
+            } else {
+                None
+            }
+        }
+        AttachmentCleanupPhase::Confirming => {
+            let amount = dialog.selected_bucket();
+            let outcome = ModalFrame::new("pod_attachment_cleanup_modal", "确认清理服务器附件")
+                .confirm_label("确认清理")
+                .confirm_style(ActionStyle::Danger)
+                .show(ctx, theme, |ui, _controls| {
+                    ui.label(
+                        RichText::new(format!(
+                            "将删除 {} 个附件（{}），不可恢复，且所有设备生效",
+                            amount.file_count,
+                            format_bytes(amount.bytes)
+                        ))
+                        .size(theme.font_body())
+                        .color(theme.colors.text),
+                    );
+                    ui.label(
+                        RichText::new("只清理已发送附件（不含上传中/待发）")
+                            .size(theme.font_small())
+                            .color(theme.colors.muted),
+                    );
+                });
+            if outcome.closed || outcome.buttons.cancel_clicked() {
+                Some(AttachmentCleanupDialogAction::BackToSelection)
+            } else if outcome.buttons.confirm_clicked() {
+                Some(AttachmentCleanupDialogAction::SubmitCleanup)
+            } else {
+                None
+            }
+        }
+        AttachmentCleanupPhase::Submitting => {
+            let _outcome = ModalFrame::new("pod_attachment_cleanup_modal", "清理服务器附件")
+                .not_closable()
+                .confirm_label("清理中…")
+                .confirm_style(ActionStyle::Accent)
+                .confirm_enabled(false)
+                .cancel_enabled(false)
+                .show(ctx, theme, |ui, _controls| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在清理服务器附件，请稍候…")
+                                .size(theme.font_body())
+                                .color(theme.colors.text),
+                        );
+                    });
+                });
+            None
+        }
+        AttachmentCleanupPhase::SubmitError(message) => {
+            let outcome = ModalFrame::new("pod_attachment_cleanup_modal", "清理服务器附件")
+                .confirm_label("重试")
+                .confirm_style(ActionStyle::Accent)
+                .show(ctx, theme, |ui, _controls| {
+                    ui.label(
+                        RichText::new("清理未完成。")
+                            .size(theme.font_body())
+                            .color(theme.colors.text),
+                    );
+                    error_label(ui, theme, &message);
+                    ui.label(
+                        RichText::new("可重试，或取消关闭弹窗。")
+                            .size(theme.font_small())
+                            .color(theme.colors.muted),
+                    );
+                });
+            if outcome.closed || outcome.buttons.cancel_clicked() {
+                Some(AttachmentCleanupDialogAction::Close)
+            } else if outcome.buttons.confirm_clicked() {
+                Some(AttachmentCleanupDialogAction::RetryCleanup)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 「清理服务器附件」弹窗入口（app 每帧最后统一绘制；设置页入口先走 preview loading）。
+pub fn attachment_cleanup_modal(ctx: &egui::Context, app: &mut PodApp) {
+    let Some(mut dialog) = app.attachment_cleanup.take() else {
+        return;
+    };
+    let theme = app.theme.clone();
+    match attachment_cleanup_dialog(ctx, &theme, &mut dialog) {
+        Some(AttachmentCleanupDialogAction::Close) => app.cancel_attachment_cleanup(),
+        Some(AttachmentCleanupDialogAction::BackToSelection) => {
+            app.attachment_cleanup = Some(dialog);
+            app.back_to_attachment_cleanup_selection();
+        }
+        Some(AttachmentCleanupDialogAction::RetryPreview) => {
+            app.cancel_attachment_cleanup();
+            app.start_attachment_cleanup_preview();
+        }
+        Some(AttachmentCleanupDialogAction::RequestConfirmation) => {
+            app.attachment_cleanup = Some(dialog);
+            app.confirm_attachment_cleanup_selection();
+        }
+        Some(AttachmentCleanupDialogAction::SubmitCleanup) => {
+            let scope = dialog.scope;
+            app.attachment_cleanup = Some(dialog);
+            app.submit_attachment_cleanup(scope);
+        }
+        Some(AttachmentCleanupDialogAction::RetryCleanup) => {
+            app.attachment_cleanup = Some(dialog);
+            app.retry_attachment_cleanup_submit();
+        }
+        None => app.attachment_cleanup = Some(dialog),
+    }
 }
 
 #[cfg(test)]
@@ -2000,5 +2310,543 @@ mod tests {
             Some(SettingsAction::ManualRefreshEnabled(false)),
             "开启时点击 → 请求关闭"
         );
+    }
+    /// task-24 回归：设置页两个 ghost 组按钮在 disabled 时不得丢组宽。
+    #[test]
+    fn settings_disabled_ghost_group_buttons_keep_their_group_width() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        ctx.enable_accesskit();
+        let snapshot = SettingsSnapshot {
+            settings: crate::ui_prefs::UiSettings::default(),
+            keymap: crate::input::KeyMap::default(),
+            font_note: "系统默认字体".to_owned(),
+            settings_status: "已保存".to_owned(),
+            settings_write_failed: false,
+            cache_label: "0 B".to_owned(),
+            download_dir: "下载\\Pod".to_owned(),
+            download_dir_custom: false,
+            cache_clear_pending: false,
+            server_attachments_usage: "已用 0 B / 配额 —（读取中或暂不可用）".to_owned(),
+            server_attachments_enabled: true,
+            demo_mode: false,
+            authenticated: true,
+            connection: "已连接".to_owned(),
+            core_ready: true,
+            protocol: Some(4),
+            server_line: "https://pod.invalid".to_owned(),
+            account_id: None,
+            nickname: "测试用户".to_owned(),
+            device_line: "Windows · 设备 d1".to_owned(),
+            auto_login_line: "未保存".to_owned(),
+            auto_login: false,
+            key_line: "未保存".to_owned(),
+            key_can_forget: false,
+            key_forget_pending: false,
+            trust_devices: Vec::new(),
+            trust_requests: Vec::new(),
+            trust_loading: false,
+            trust_error: None,
+            trust_purge_pending: None,
+            data_dir: "data".to_owned(),
+            log_line: "stderr".to_owned(),
+        };
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 5000.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let _ = settings_sections(ui, &theme, &snapshot);
+            },
+        );
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let width = |label: &str| -> f64 {
+            let node = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .map(|(_, node)| node)
+                .unwrap_or_else(|| panic!("accesskit node {label:?}"));
+            let bounds = node.bounds().unwrap_or_else(|| panic!("bounds {label:?}"));
+            bounds.x1 - bounds.x0
+        };
+        let download_rect = width("更改下载位置…");
+        let reset_default_rect = width("恢复默认");
+        let copy_id = width("复制设备 ID");
+        let logout = width("登出");
+        let forget_key = width("忘记本机密钥");
+        let cleanup_button = width("清理服务器附件…");
+        let cleanup_pos =
+            test_support::text_center(&output, "清理服务器附件…").expect("cleanup entry");
+        let texts = cleanup_texts(&output);
+        assert!(texts.iter().any(|text| text == "服务器附件"));
+        assert!(texts.iter().any(|text| text == "服务器附件用量"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == &snapshot.server_attachments_usage),
+            "服务器附件用量行应显示 usage 字符串：{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "清理服务器附件…"));
+        assert!(
+            texts.iter().any(|text| text == "只清理已发送附件（不含上传中/待发）。清理不可恢复且所有设备生效；本地已下载缓存不受影响。"),
+            "入口需说明只清已发送附件：{texts:?}"
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            reset_default_rect, download_rect,
+            "disabled 恢复默认保持组宽"
+        );
+        assert_eq!(forget_key, copy_id, "disabled 忘记本机密钥保持组宽");
+        assert_eq!(logout, copy_id, "登出（enabled）同组宽");
+        assert!(reset_default_rect > f64::from(theme.dialog_button_size().x));
+        assert!(forget_key > f64::from(ButtonSize::Compact.min_width(&theme)));
+        assert!(cleanup_button > f64::from(theme.dialog_button_size().x));
+
+        // task-63：点「清理服务器附件…」只返回打开 preview 的动作（app 再入队 preview 命令）。
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 5000.0));
+        let press = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(cleanup_pos),
+                    egui::Event::PointerButton {
+                        pos: cleanup_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let _ = settings_sections(ui, &theme, &snapshot);
+            },
+        );
+        press.drop_without_applying_deltas();
+        let mut action = None;
+        let release = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: cleanup_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                action = settings_sections(ui, &theme, &snapshot);
+            },
+        );
+        release.drop_without_applying_deltas();
+        assert_eq!(action, Some(SettingsAction::OpenAttachmentCleanup));
+    }
+
+    // -----------------------------------------------------------------
+    // task-63：设置→文件与缓存→服务器附件；清理预览/二次确认弹窗无头流程
+    // -----------------------------------------------------------------
+
+    fn cleanup_preview_fixture() -> pod_core::net::AttachmentCleanupPreview {
+        pod_core::net::AttachmentCleanupPreview {
+            cutoff_at: 1_797_000_000_000,
+            buckets: vec![
+                pod_core::net::AttachmentCleanupBucket {
+                    scope: "older_than_7d".to_owned(),
+                    file_count: 2,
+                    bytes: 12_345,
+                },
+                pod_core::net::AttachmentCleanupBucket {
+                    scope: "within_7d".to_owned(),
+                    file_count: 1,
+                    bytes: 678,
+                },
+                pod_core::net::AttachmentCleanupBucket {
+                    scope: "all".to_owned(),
+                    file_count: 3,
+                    bytes: 13_023,
+                },
+            ],
+            // usage 含 pending，故意 != all bucket（契约 §7）。
+            usage: pod_core::net::AttachmentUsage {
+                used_bytes: 14_000,
+                quota_bytes: 1_073_741_824,
+                file_count: 4,
+            },
+        }
+    }
+
+    fn cleanup_dialog() -> AttachmentCleanupDialog {
+        AttachmentCleanupDialog::from_preview(cleanup_preview_fixture())
+    }
+
+    fn cleanup_frame(
+        ctx: &egui::Context,
+        theme: &ThemeTokens,
+        dialog: &mut AttachmentCleanupDialog,
+        events: Vec<egui::Event>,
+    ) -> (Option<AttachmentCleanupDialogAction>, egui::FullOutput) {
+        test_support::run(ctx, events, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), theme, dialog)
+        })
+    }
+
+    fn cleanup_warm(
+        ctx: &egui::Context,
+        theme: &ThemeTokens,
+        dialog: &mut AttachmentCleanupDialog,
+    ) {
+        for _ in 0..2 {
+            let (_, output) = cleanup_frame(ctx, theme, dialog, Vec::new());
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    fn cleanup_texts(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn escape_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn attachment_cleanup_selecting_defaults_and_scope_switch_uses_server_bucket() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        ctx.enable_accesskit();
+        let mut dialog = cleanup_dialog();
+        // AccessKit 的 update 是增量的：跨几帧 union labels（模态首帧仅布局，不含全部节点）。
+        let mut labels: Vec<String> = Vec::new();
+        let mut roles: Vec<egui::Role> = Vec::new();
+        for _ in 0..4 {
+            let (_, frame) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+            if let Some(update) = frame.platform_output.accesskit_update.as_ref() {
+                roles.extend(update.nodes.iter().map(|(_, node)| node.role()));
+                labels.extend(
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| node.label().map(str::to_owned)),
+                );
+            }
+            frame.drop_without_applying_deltas();
+        }
+        let (action, output) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let texts = cleanup_texts(&output);
+        assert_eq!(action, None);
+        assert!(
+            labels.iter().any(|label| label == "清理服务器附件"),
+            "modal title a11y: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "清理范围"),
+            "combo a11y label: {labels:?}"
+        );
+        assert!(
+            roles.contains(&egui::Role::Dialog),
+            "modal root role=Dialog：{roles:?}"
+        );
+        assert!(
+            roles.contains(&egui::Role::ComboBox),
+            "scope role=ComboBox：{roles:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "清理服务器附件"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "清理范围"),
+            "选择框应有可读标签：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "7 天外"),
+            "默认选中 7 天外：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "只清理已发送附件（不含上传中/待发）"),
+            "必须说明只清已发送附件：{texts:?}"
+        );
+        let older_line = format!("将清理 2 个附件，释放 {}", format_bytes(12_345));
+        assert!(
+            texts.iter().any(|text| text == &older_line),
+            "{older_line:?} missing: {texts:?}"
+        );
+        let scope_pos = test_support::text_center(&output, "7 天外").expect("7 天外 selected_text");
+        output.drop_without_applying_deltas();
+
+        // 打开单选下拉：必须出现另两个范围选项（非 checkbox 状态）。
+        let (_, opened) = test_support::click(&ctx, scope_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        opened.drop_without_applying_deltas();
+        let (_, popup) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let popup_texts = cleanup_texts(&popup);
+        assert!(
+            popup_texts.iter().any(|text| text == "7 天内"),
+            "{popup_texts:?}"
+        );
+        assert!(
+            popup_texts.iter().any(|text| text == "全部"),
+            "{popup_texts:?}"
+        );
+        let within_pos = test_support::text_center(&popup, "7 天内").expect("7 天内 option");
+        popup.drop_without_applying_deltas();
+        let (_, chosen) = test_support::click(&ctx, within_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        chosen.drop_without_applying_deltas();
+        assert_eq!(
+            dialog.scope,
+            AttachmentCleanupScope::Within7d,
+            "下拉应单选切换 scope"
+        );
+        let (_, switched) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let switched_texts = cleanup_texts(&switched);
+        let within_line = format!("将清理 1 个附件，释放 {}", format_bytes(678));
+        assert!(
+            switched_texts.iter().any(|text| text == &within_line),
+            "{within_line:?}: {switched_texts:?}"
+        );
+        switched.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn attachment_cleanup_zero_bucket_disables_primary_button() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        let mut preview = cleanup_preview_fixture();
+        preview.buckets[0].file_count = 0;
+        preview.buckets[0].bytes = 0;
+        let mut dialog = AttachmentCleanupDialog::from_preview(preview);
+        cleanup_warm(&ctx, &theme, &mut dialog);
+        let (_, output) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let texts = cleanup_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "将清理 0 个附件，释放 0 B"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "该范围没有可清理的附件。"),
+            "{texts:?}"
+        );
+        let mut primary_pos = test_support::text_center(&output, "清理…");
+        output.drop_without_applying_deltas();
+        if primary_pos.is_none() {
+            // disabled 按钮文字可能被 egui 省略；用默认 bucket 场景的按钮位置兜底不可取，直接报错。
+            panic!("disabled 清理… 按钮应仍绘制（灰字），以便确认禁用态");
+        }
+        let pos = primary_pos.take().unwrap();
+        let (action, clicked) = test_support::click(&ctx, pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, None, "count==0 时主按钮禁用，点击不能进入确认");
+        assert_eq!(dialog.phase, AttachmentCleanupPhase::Selecting);
+    }
+
+    #[test]
+    fn attachment_cleanup_confirm_flow_and_cancel_escape_have_no_side_effect() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        let mut dialog = cleanup_dialog();
+        cleanup_warm(&ctx, &theme, &mut dialog);
+        let (_, output) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let main_pos = test_support::text_center(&output, "清理…").expect("清理… primary");
+        let cancel_pos = test_support::text_center(&output, "取消").expect("取消 primary");
+        output.drop_without_applying_deltas();
+        let (action, clicked) = test_support::click(&ctx, cancel_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(
+            action,
+            Some(AttachmentCleanupDialogAction::Close),
+            "Selecting 取消只关闭弹窗（无副作用）"
+        );
+        let (action, clicked) = test_support::click(&ctx, main_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(
+            action,
+            Some(AttachmentCleanupDialogAction::RequestConfirmation)
+        );
+
+        dialog.phase = AttachmentCleanupPhase::Confirming;
+        cleanup_warm(&ctx, &theme, &mut dialog);
+        let (_, confirm) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+        let confirm_texts = cleanup_texts(&confirm);
+        let warning = format!(
+            "将删除 2 个附件（{}），不可恢复，且所有设备生效",
+            format_bytes(12_345)
+        );
+        assert!(
+            confirm_texts.iter().any(|text| text == &warning),
+            "{warning:?}: {confirm_texts:?}"
+        );
+        assert!(
+            confirm_texts.iter().any(|text| text == "确认清理"),
+            "{confirm_texts:?}"
+        );
+        let confirm_pos = test_support::text_center(&confirm, "确认清理").expect("确认清理");
+        let cancel_pos = test_support::text_center(&confirm, "取消").expect("取消");
+        confirm.drop_without_applying_deltas();
+
+        let (action, clicked) = test_support::click(&ctx, confirm_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::SubmitCleanup));
+
+        let (action, clicked) = test_support::click(&ctx, cancel_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::BackToSelection));
+
+        dialog.phase = AttachmentCleanupPhase::Confirming;
+        cleanup_warm(&ctx, &theme, &mut dialog);
+        let (action, escaped) = cleanup_frame(&ctx, &theme, &mut dialog, vec![escape_event()]);
+        escaped.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::BackToSelection));
+    }
+
+    #[test]
+    fn attachment_cleanup_submitting_locks_buttons_and_escape() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        let mut dialog = cleanup_dialog();
+        dialog.phase = AttachmentCleanupPhase::Submitting;
+        dialog.submit_request = Some(77);
+        cleanup_warm(&ctx, &theme, &mut dialog);
+        for _ in 0..2 {
+            let (action, output) = cleanup_frame(&ctx, &theme, &mut dialog, Vec::new());
+            let texts = cleanup_texts(&output);
+            assert_eq!(action, None);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == "正在清理服务器附件，请稍候…"),
+                "{texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text == "清理中…"),
+                "loading 文案：{texts:?}"
+            );
+            let busy_pos = test_support::text_center(&output, "清理中…").expect("清理中… button");
+            output.drop_without_applying_deltas();
+            let (action, clicked) = test_support::click(&ctx, busy_pos, |ui| {
+                attachment_cleanup_dialog(ui.ctx(), &theme, &mut dialog)
+            });
+            clicked.drop_without_applying_deltas();
+            assert_eq!(action, None, "Submitting 点击主按钮不得重复提交");
+        }
+        let (action, escaped) = cleanup_frame(&ctx, &theme, &mut dialog, vec![escape_event()]);
+        escaped.drop_without_applying_deltas();
+        assert_eq!(action, None, "Submitting 不可 Esc 关闭（not_closable）");
+    }
+
+    #[test]
+    fn attachment_cleanup_loading_and_errors_offer_retry_or_cancel() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+
+        let mut loading = AttachmentCleanupDialog::loading_preview(Some(5));
+        cleanup_warm(&ctx, &theme, &mut loading);
+        let (_, output) = cleanup_frame(&ctx, &theme, &mut loading, Vec::new());
+        let texts = cleanup_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "正在获取可清理附件…"),
+            "{texts:?}"
+        );
+        let cancel_pos = test_support::text_center(&output, "取消").expect("loading 取消");
+        output.drop_without_applying_deltas();
+        let (action, clicked) = test_support::click(&ctx, cancel_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut loading)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(
+            action,
+            Some(AttachmentCleanupDialogAction::Close),
+            "loading 取消无副作用"
+        );
+
+        let mut preview_error =
+            AttachmentCleanupDialog::preview_error("获取清理预览失败：network down");
+        cleanup_warm(&ctx, &theme, &mut preview_error);
+        let (_, output) = cleanup_frame(&ctx, &theme, &mut preview_error, Vec::new());
+        let texts = cleanup_texts(&output);
+        assert!(
+            texts.iter().any(|text| text.contains("获取清理预览失败")),
+            "{texts:?}"
+        );
+        let retry_pos = test_support::text_center(&output, "重试").expect("preview 重试");
+        let cancel_pos = test_support::text_center(&output, "取消").expect("preview 取消");
+        output.drop_without_applying_deltas();
+        let (action, clicked) = test_support::click(&ctx, retry_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut preview_error)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::RetryPreview));
+        let (action, clicked) = test_support::click(&ctx, cancel_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut preview_error)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::Close));
+
+        let mut submit_error = cleanup_dialog();
+        submit_error.phase =
+            AttachmentCleanupPhase::SubmitError("清理服务器附件失败：network down".to_owned());
+        cleanup_warm(&ctx, &theme, &mut submit_error);
+        let (_, output) = cleanup_frame(&ctx, &theme, &mut submit_error, Vec::new());
+        let texts = cleanup_texts(&output);
+        assert!(
+            texts.iter().any(|text| text.contains("清理服务器附件失败")),
+            "{texts:?}"
+        );
+        let retry_pos = test_support::text_center(&output, "重试").expect("submit 重试");
+        let cancel_pos = test_support::text_center(&output, "取消").expect("submit 取消");
+        output.drop_without_applying_deltas();
+        let (action, clicked) = test_support::click(&ctx, retry_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut submit_error)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::RetryCleanup));
+        let (action, clicked) = test_support::click(&ctx, cancel_pos, |ui| {
+            attachment_cleanup_dialog(ui.ctx(), &theme, &mut submit_error)
+        });
+        clicked.drop_without_applying_deltas();
+        assert_eq!(action, Some(AttachmentCleanupDialogAction::Close));
     }
 }

@@ -4,7 +4,7 @@
 //! - `SessionViewState` 是本文件主动迁移的会话视图字段（不含 egui/worker thread-local）；
 //! - `reduce_worker_event` 只改 state 并返回 `Vec<UiEffect>`（不做入队/持久化/附件 thread-local 写）；
 //! - `PodApp::execute_ui_effects` 是薄壳，按顺序执行副作用；
-//! - 全部 WorkerEvent 变体都在本文件的 match 中（51/51）；需要入队/持久化/复杂 UI 方法的操作一律经
+//! - 全部 WorkerEvent 变体都在本文件的 match 中；需要入队/持久化/复杂 UI 方法的操作一律经
 //!   `UiEffect` 返回，由 `PodApp::execute_ui_effects` 薄壳执行；无 legacy fallback。
 
 use super::state::*;
@@ -38,6 +38,8 @@ pub(super) struct SessionViewState {
     pub trust_inflight: HashMap<u64, TrustRequestKind>,
     pub device_rename: Option<DeviceRenameDialog>,
     pub send_in_flight: u32,
+    pub attachment_uploads: crate::attachment_send::AttachmentUploadState,
+    pub attachment_cleanup: Option<AttachmentCleanupDialog>,
     pub send_count: u32,
     pub retry_in_flight: u32,
     pub moments: Vec<Moment>,
@@ -59,11 +61,26 @@ pub(super) struct SessionViewState {
     pub agents_error: Option<String>,
     pub agent_create: Option<contacts::AgentCreateDialog>,
     pub agent_edit: Option<contacts::AgentEditDialog>,
+    pub profile_page: Option<profile::ProfilePage>,
+    pub profile_update_request: Option<u64>,
+    pub group_create: Option<group::GroupCreateDialog>,
+    pub group_info_page: Option<group::GroupInfoPage>,
+    pub group_dissolve_confirm: Option<group::GroupDissolveConfirm>,
+    pub group_remove_confirm: Option<group::GroupRemoveMemberConfirm>,
     pub read_only_conversations: HashSet<ConversationId>,
     pub conversations: Vec<Conversation>,
+    pub contact_groups: Vec<worker::ContactGroupSnapshot>,
     pub core_meta: HashMap<ConversationId, CoreMeta>,
     pub selected: Option<ConversationId>,
     pub history: HistoryPager,
+    /// H5：引用目标/窗口外 jump 临时只读视图 + quote cache（宿主 reducer 改；不写 DB）。
+    pub quote_target: Option<crate::quote::QuoteTarget>,
+    pub quote_jump: Option<crate::quote::QuoteJump>,
+    pub highlight_message_seq: Option<i64>,
+    pub highlight_until: f64,
+    pub quote_cache: HashMap<crate::quote::QuoteCacheKey, crate::demo::Message>,
+    /// H5：pin/mute 命令在途（Conversations/Notice 收敛）。
+    pub preference_in_flight: bool,
     pub reported_read: HashMap<ConversationId, i64>,
     pub screen: Screen,
     pub nav: NavSection,
@@ -87,6 +104,8 @@ pub(super) enum UiEffect {
     ClearSessionRecord,
     ResetAfterLogout,
     ClearWorkerHandle,
+    /// 资料更新成功：把新昵称/头像写回 settings.json 的 session 元数据。
+    PersistProfileSession,
     DeliverAttachmentReady {
         file_id: String,
         image: crate::attachments::DecodedImage,
@@ -116,6 +135,12 @@ pub(super) enum UiEffect {
     SelectConversation(ConversationId),
     ConsumePendingRoute,
     MaybeNotify(Box<MessageRow>),
+    /// H2：所有 CoreEvent::ReadUpdated 都经 gate 判定 Cancel（peer=true 也传；gate 会忽略）。
+    NotificationReadUpdated {
+        conversation_id: String,
+        read_seq: i64,
+        peer: bool,
+    },
     OnDeviceRequest(crate::pod_system::DeviceRequestEventFields),
     CompleteAuthentication {
         auth: AuthInfo,
@@ -153,6 +178,8 @@ impl SessionViewState {
             trust_inflight: std::mem::take(&mut app.trust_inflight),
             device_rename: std::mem::take(&mut app.device_rename),
             send_in_flight: app.send_in_flight,
+            attachment_uploads: std::mem::take(&mut app.attachment_uploads),
+            attachment_cleanup: std::mem::take(&mut app.attachment_cleanup),
             send_count: app.send_count,
             retry_in_flight: app.retry_in_flight,
             moments: std::mem::take(&mut app.moments),
@@ -174,11 +201,24 @@ impl SessionViewState {
             agents_error: std::mem::take(&mut app.agents_error),
             agent_create: std::mem::take(&mut app.agent_create),
             agent_edit: std::mem::take(&mut app.agent_edit),
+            profile_page: std::mem::take(&mut app.profile_page),
+            profile_update_request: app.profile_update_request.take(),
+            group_create: std::mem::take(&mut app.group_create),
+            group_info_page: std::mem::take(&mut app.group_info_page),
+            group_dissolve_confirm: std::mem::take(&mut app.group_dissolve_confirm),
+            group_remove_confirm: std::mem::take(&mut app.group_remove_confirm),
             read_only_conversations: std::mem::take(&mut app.read_only_conversations),
             conversations: std::mem::take(&mut app.conversations),
+            contact_groups: std::mem::take(&mut app.contact_groups),
             core_meta: std::mem::take(&mut app.core_meta),
             selected: app.selected,
             history: std::mem::take(&mut app.history),
+            quote_target: app.quote_target.take(),
+            quote_jump: app.quote_jump.take(),
+            highlight_message_seq: app.highlight_message_seq,
+            highlight_until: app.highlight_until,
+            quote_cache: std::mem::take(&mut app.quote_cache),
+            preference_in_flight: app.preference_in_flight,
             reported_read: std::mem::take(&mut app.reported_read),
             screen: app.screen,
             nav: app.nav,
@@ -215,6 +255,8 @@ impl SessionViewState {
         app.trust_inflight = self.trust_inflight;
         app.device_rename = self.device_rename;
         app.send_in_flight = self.send_in_flight;
+        app.attachment_uploads = self.attachment_uploads;
+        app.attachment_cleanup = self.attachment_cleanup;
         app.send_count = self.send_count;
         app.retry_in_flight = self.retry_in_flight;
         app.moments = self.moments;
@@ -236,11 +278,24 @@ impl SessionViewState {
         app.agents_error = self.agents_error;
         app.agent_create = self.agent_create;
         app.agent_edit = self.agent_edit;
+        app.profile_page = self.profile_page;
+        app.profile_update_request = self.profile_update_request;
+        app.group_create = self.group_create;
+        app.group_info_page = self.group_info_page;
+        app.group_dissolve_confirm = self.group_dissolve_confirm;
+        app.group_remove_confirm = self.group_remove_confirm;
         app.read_only_conversations = self.read_only_conversations;
         app.conversations = self.conversations;
+        app.contact_groups = self.contact_groups;
         app.core_meta = self.core_meta;
         app.selected = self.selected;
         app.history = self.history;
+        app.quote_target = self.quote_target;
+        app.quote_jump = self.quote_jump;
+        app.highlight_message_seq = self.highlight_message_seq;
+        app.highlight_until = self.highlight_until;
+        app.quote_cache = self.quote_cache;
+        app.preference_in_flight = self.preference_in_flight;
         app.reported_read = self.reported_read;
         app.screen = self.screen;
         app.nav = self.nav;
@@ -264,6 +319,9 @@ impl SessionViewState {
             .map(|conversation| (conversation.id, conversation.messages))
             .collect();
         self.core_meta.clear();
+        // H4：普通会话顺序唯一 owner 是 core `conversations::list`（hidden→pinned_at DESC→
+        // last_message_at DESC→id ASC）。这里严格按快照顺序 push，**绝不重排普通行**；
+        // 只随后对「Pod系统」做 pinned-aware 单行插入。
         let mut views: Vec<Conversation> = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
             self.core_meta.insert(
@@ -271,16 +329,22 @@ impl SessionViewState {
                 CoreMeta {
                     protocol_id: snapshot.protocol_id,
                     last_seq: snapshot.last_seq,
+                    raw_title: snapshot.raw_title,
+                    muted: snapshot.muted,
+                    is_group: snapshot.is_group,
                 },
             );
             let mut view = snapshot.view;
+            // H5：用同一 ConversationSnapshot.muted 填 Conversation.muted（列表/聊天菜单）与
+            // CoreMeta.muted（H2 gate 输入），两者同源；view 的 db 投影不另成真值。
+            view.muted = snapshot.muted;
             if let Some(messages) = previous_messages.remove(&view.id) {
                 view.messages = messages;
             }
             views.push(view);
         }
-        // M4：把本地合成的「Pod系统」普通会话按最后活动时间并入（不置顶）；必须在
-        // still_present 判断之前并入（与 PodApp::merge_pod_system_view 同规则）。
+        // M4/H4：把本地合成的「Pod系统」按 pinned-aware 单行插入普通会话列表（永不置顶、
+        // 不重排普通行）；必须在 still_present 判断之前并入（与 PodApp::merge_pod_system_view 同规则）。
         let now_ms = super::wall_now_ms();
         let _ = self.pod_system.expire_due(now_ms);
         if self.auth.is_some() && !self.demo_mode {
@@ -303,7 +367,10 @@ impl SessionViewState {
             if needs_messages {
                 effects.push(UiEffect::LoadMessages(id));
             }
-            effects.push(UiEffect::MarkReadSelected);
+            // task-115：transient quote jump 只读；Conversations 全快照绝不触发 markRead/清 unread。
+            if self.quote_jump.is_none() {
+                effects.push(UiEffect::MarkReadSelected);
+            }
         }
         effects
     }
@@ -335,7 +402,12 @@ impl SessionViewState {
         }
         conversation.last_message = row.text.lines().next().unwrap_or_default().to_owned();
         conversation.updated_at = crate::view::clock(row.at_ms);
+        // H4：仅更新当前选中行的显示字段，不在此重排/推新顺序；worker 随后发 core 有序的
+        // Conversations 全快照（MessageAppended/Updated → conversations_changed）覆盖顺序。
         conversation.sort_at_ms = row.at_ms;
+        // H5：新入站/结算行可能带 reply/被引用目标出现；在会话窗口内重算 quote 块派生。
+        let cache = self.quote_cache.clone();
+        crate::quote::enrich_quotes(&mut conversation.messages, view_id, &cache);
     }
 
     pub(super) fn finish_trust_request(&mut self, request_id: u64) {
@@ -373,6 +445,8 @@ impl SessionViewState {
         self.login_cancelling = false;
         self.send_in_flight = 0;
         self.retry_in_flight = 0;
+        self.attachment_uploads = Default::default();
+        self.attachment_cleanup = None;
         self.last_sync_at = 0.0;
         self.trust_devices.clear();
         self.trust_requests.clear();
@@ -385,6 +459,19 @@ impl SessionViewState {
         self.device_name_sync_pending = false;
         self.device_request_busy = false;
         self.notifications_ready = false;
+        self.profile_page = None;
+        self.profile_update_request = None;
+        self.group_create = None;
+        self.group_info_page = None;
+        self.group_dissolve_confirm = None;
+        self.group_remove_confirm = None;
+        self.contact_groups.clear();
+        self.quote_target = None;
+        self.quote_jump = None;
+        self.quote_cache.clear();
+        self.highlight_message_seq = None;
+        self.highlight_until = 0.0;
+        self.preference_in_flight = false;
     }
 }
 
@@ -412,6 +499,9 @@ pub(super) fn reduce_worker_event(
             }
             if next_state.is_online() {
                 state.sync_error = None;
+                // H2 硬约束：notifications_ready false→true 只改变 host.system_enabled 输入，
+                // **不是** NotificationGate reset 时点（Reset 只在 CompleteAuthentication /
+                // ResetAfterLogout / on_exit 等会话边界）；见 worker_events / actions。
                 state.notifications_ready = true;
                 if !was_online {
                     effects.push(UiEffect::RefreshTrust);
@@ -641,10 +731,14 @@ pub(super) fn reduce_worker_event(
             }
             state.moments_error = Some(error);
         }
-        WorkerEvent::Notice(text) => effects.push(UiEffect::Notice {
-            text,
-            at: state.frame_time,
-        }),
+        WorkerEvent::Notice(text) => {
+            // H5：pin/mute 失败只发 Notice（不乐观改状态）；清在途禁用。
+            state.preference_in_flight = false;
+            effects.push(UiEffect::Notice {
+                text,
+                at: state.frame_time,
+            });
+        }
         WorkerEvent::TrustState { devices, requests } => {
             state.finish_trust_request(request_id);
             state.trust_devices = devices;
@@ -705,6 +799,69 @@ pub(super) fn reduce_worker_event(
                 dialog.submitting = false;
                 dialog.error = Some(error);
             } else {
+                effects.push(UiEffect::Notice {
+                    text: error,
+                    at: state.frame_time,
+                });
+            }
+        }
+        WorkerEvent::ProfileUpdated(profile) => {
+            // 只认当前在途 request_id（旧回包不得覆盖新输入/新资料）。
+            if state.profile_update_request.is_some()
+                && state.profile_update_request != Some(request_id)
+            {
+                effects.push(UiEffect::Info(format!(
+                    "忽略过期资料更新回包 request_id={request_id}"
+                )));
+            } else {
+                state.profile_update_request = None;
+                let same_account = state.auth.as_ref().is_some_and(|auth| {
+                    profile.account_id.is_empty() || auth.account_id == profile.account_id
+                });
+                if same_account {
+                    let nickname = if profile.nickname.trim().is_empty() {
+                        crate::worker::DEFAULT_NICKNAME.to_owned()
+                    } else {
+                        profile.nickname.trim().to_owned()
+                    };
+                    if let Some(auth) = state.auth.as_mut() {
+                        auth.nickname = nickname.clone();
+                        auth.avatar = profile.avatar.clone();
+                    }
+                    if let Some(page) = state.profile_page.as_mut() {
+                        page.nickname = nickname.clone();
+                        page.original_nickname = nickname;
+                        page.avatar = profile.avatar.clone();
+                        page.original_avatar = profile.avatar.clone();
+                        page.saving = false;
+                        page.error = None;
+                    }
+                    effects.push(UiEffect::PersistProfileSession);
+                    effects.push(UiEffect::Notice {
+                        text: "资料已更新".to_owned(),
+                        at: state.frame_time,
+                    });
+                } else {
+                    effects.push(UiEffect::Info(format!(
+                        "忽略账号不匹配的资料更新回包 account_id={}",
+                        profile.account_id
+                    )));
+                }
+            }
+        }
+        WorkerEvent::ProfileUpdateFailed(error) => {
+            if state.profile_update_request.is_some()
+                && state.profile_update_request != Some(request_id)
+            {
+                effects.push(UiEffect::Info(format!(
+                    "忽略过期资料更新失败回包 request_id={request_id}"
+                )));
+            } else {
+                state.profile_update_request = None;
+                if let Some(page) = state.profile_page.as_mut() {
+                    page.saving = false;
+                    page.error = Some(error.clone());
+                }
                 effects.push(UiEffect::Notice {
                     text: error,
                     at: state.frame_time,
@@ -838,8 +995,27 @@ pub(super) fn reduce_worker_event(
             });
         }
         WorkerEvent::Conversations(snapshots) => {
+            // H5：置顶/免打扰成功由 pref→ConversationsChanged 全快照收敛；清在途。
+            state.preference_in_flight = false;
             effects.extend(state.apply_conversations_view(snapshots));
             effects.push(UiEffect::ConsumePendingRoute);
+        }
+        WorkerEvent::ContactGroups(snapshots) => {
+            state.contact_groups = snapshots;
+            // 如果正在查看的群聊信息已不在任何群快照（被解散/被移除），退回上一个页面。
+            if let Some(page) = state.group_info_page.as_ref()
+                && !state
+                    .contact_groups
+                    .iter()
+                    .any(|snapshot| snapshot.view_id == page.view_id)
+                && !state
+                    .conversations
+                    .iter()
+                    .any(|conversation| conversation.id == page.view_id)
+            {
+                state.group_info_page = None;
+                state.group_remove_confirm = None;
+            }
         }
         WorkerEvent::ConversationHidden { view_id, error } => {
             let now = state.frame_time;
@@ -893,7 +1069,9 @@ pub(super) fn reduce_worker_event(
                         conversation.messages.clear();
                         conversation.unread = 0;
                     }
-                    state.history.forget(id);
+                    // U-15：清空后是「已加载的空窗口」而非未装载，标记为空已装载，
+                    // 让已选会话立即显示空消息态（否则 history.state=None 会被当作加载中）。
+                    state.history.reset(id, 0, false);
                 }
                 let message = match view_id {
                     Some(_) => format!("已清空本机聊天记录（{deleted} 条）"),
@@ -915,8 +1093,14 @@ pub(super) fn reduce_worker_event(
             rows,
             last_seq,
             has_more,
+            warm_pending,
         } => {
-            let messages = crate::view::messages(&rows);
+            let mut messages = crate::view::messages(&rows);
+            // H5：主窗口替换 → 清该会话 quote cache（窗口外 jump 的临时缓存不跨窗口复用）；
+            // 然后按新窗口派生 quote 块（同一窗口内可解析；否则「原文不可用」）。
+            state.quote_cache.retain(|(cid, _), _| *cid != view_id);
+            let cache = state.quote_cache.clone();
+            crate::quote::enrich_quotes(&mut messages, view_id, &cache);
             let oldest = crate::history::oldest_confirmed_seq(&messages);
             if let Some(conversation) = state
                 .conversations
@@ -928,7 +1112,14 @@ pub(super) fn reduce_worker_event(
             if let Some(meta) = state.core_meta.get_mut(&view_id) {
                 meta.last_seq = meta.last_seq.max(last_seq);
             }
-            state.history.reset(view_id, oldest, has_more && oldest > 0);
+            // U-15：空窗口可能只是 warm 前快照（warm_pending=true），显式交给 History；
+            // chat gate 只认 !warm_pending 的 loaded-empty，不因 history.state 是 Some 就显示空态。
+            state.history.reset_with_warm_pending(
+                view_id,
+                oldest,
+                has_more && oldest > 0,
+                warm_pending,
+            );
         }
         WorkerEvent::EarlierMessages {
             view_id,
@@ -945,12 +1136,20 @@ pub(super) fn reduce_worker_event(
                 .find(|conversation| conversation.id == view_id)
             {
                 prepended = crate::history::prepend_messages(&mut conversation.messages, older);
+                // H5：前插后新目标可能在窗口内 → 重算 quote 块派生。
+                let cache = state.quote_cache.clone();
+                crate::quote::enrich_quotes(&mut conversation.messages, view_id, &cache);
             }
-            let apply =
-                state
-                    .history
-                    .apply_page(view_id, before_seq, head_seq, rows.len(), has_more);
-            if !apply.has_more && (prepended > 0 || rows.is_empty()) {
+            let _ = state
+                .history
+                .apply_page(view_id, before_seq, head_seq, rows.len(), has_more);
+            // 本地页耗尽后仍可用显式远端回源（remote_state != Exhausted）：只在真的没有
+            // 任何更早来源时才提示「已到最早消息」。
+            let no_older_left = state
+                .history
+                .state(view_id)
+                .is_some_and(|history| !history.can_load_older());
+            if no_older_left && (prepended > 0 || rows.is_empty()) {
                 effects.push(UiEffect::Notice {
                     text: "已到最早消息".to_owned(),
                     at: state.frame_time,
@@ -978,27 +1177,190 @@ pub(super) fn reduce_worker_event(
                 at: state.frame_time,
             });
         }
+        WorkerEvent::OlderMessages {
+            view_id,
+            before_seq,
+            fetched,
+            head_seq,
+            server_has_more,
+        } => {
+            let apply = state.history.apply_remote_page(
+                view_id,
+                before_seq,
+                head_seq,
+                usize::try_from(fetched).unwrap_or(usize::MAX),
+                server_has_more,
+            );
+            if !apply.has_more && (apply.prepended || fetched == 0) {
+                effects.push(UiEffect::Notice {
+                    text: "已到最早消息".to_owned(),
+                    at: state.frame_time,
+                });
+            }
+            if let Some(conversation) = state
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == view_id)
+            {
+                state.history.sync_oldest(
+                    view_id,
+                    crate::history::oldest_confirmed_seq(&conversation.messages),
+                );
+            }
+        }
+        WorkerEvent::OlderMessagesFailed {
+            view_id,
+            before_seq,
+            error,
+        } => {
+            state.history.fail_remote(view_id, before_seq);
+            effects.push(UiEffect::Notice {
+                text: format!("{error}（可再次上滑重试）"),
+                at: state.frame_time,
+            });
+        }
+        WorkerEvent::MessageContextLoaded {
+            view_id,
+            target_message_id,
+            target_seq,
+            mut messages,
+            target_found,
+            after_loaded,
+            after_error_code,
+        } => {
+            // H5：窗口外引用上下文回包（只读、transient）。仅当仍停留在同一会话且 jump
+            // 目标未变时应用；旧请求（切换/返回/清空后）的结果直接丢弃。
+            let same_jump = state.selected == Some(view_id)
+                && state.quote_jump.as_ref().is_some_and(|jump| {
+                    jump.view_id == view_id
+                        && jump.target_message_id == target_message_id
+                        && jump.target_seq == target_seq
+                });
+            if same_jump {
+                // task-117：remote context 的 target sender=SYSTEM 仍视为不可引用（H-4 host
+                // 第二道）：不缓存、不打开 transient、不改主窗口摘要，原文不可用 + Notice。
+                let system_target = messages.iter().any(|message| {
+                    message.message_id.as_deref() == Some(target_message_id.as_str())
+                        && message.seq == target_seq
+                        && message.role == crate::demo::Role::System
+                });
+                if !target_found || system_target {
+                    state.quote_jump = None;
+                    state.highlight_message_seq = None;
+                    effects.push(UiEffect::Notice {
+                        text: "引用原文不可用".to_owned(),
+                        at: state.frame_time,
+                    });
+                } else {
+                    // target 进入内存 quote cache（仅目标：可重算摘要）；再派生本次临时窗口
+                    // 与主窗口的 quote 块（主窗口引用块由「原文不可用」更新为摘要）。
+                    if let Some(target) = messages.iter().find(|message| {
+                        message.message_id.as_deref() == Some(target_message_id.as_str())
+                            && message.seq == target_seq
+                    }) {
+                        state
+                            .quote_cache
+                            .insert((view_id, target_message_id.clone()), target.clone());
+                    }
+                    let cache = state.quote_cache.clone();
+                    crate::quote::enrich_quotes(&mut messages, view_id, &cache);
+                    if let Some(conversation) = state
+                        .conversations
+                        .iter_mut()
+                        .find(|conversation| conversation.id == view_id)
+                    {
+                        crate::quote::enrich_quotes(&mut conversation.messages, view_id, &cache);
+                    }
+                    state.quote_jump = Some(crate::quote::QuoteJump {
+                        view_id,
+                        target_message_id,
+                        target_seq,
+                        loading: false,
+                        messages,
+                        target_found: true,
+                        after_loaded,
+                        after_error_code,
+                        error: None,
+                    });
+                    state.highlight_message_seq = Some(target_seq);
+                    state.highlight_until = state.frame_time + 2.0;
+                }
+            }
+        }
+        WorkerEvent::MessageContextFailed {
+            view_id,
+            target_message_id,
+            target_seq,
+            error,
+        } => {
+            let same_jump = state.selected == Some(view_id)
+                && state.quote_jump.as_ref().is_some_and(|jump| {
+                    jump.view_id == view_id
+                        && jump.target_message_id == target_message_id
+                        && jump.target_seq == target_seq
+                });
+            if same_jump {
+                // before 失败/401 等整体失败：不打开 before-only jump，回主窗口 + notice。
+                state.quote_jump = None;
+                state.highlight_message_seq = None;
+                effects.push(UiEffect::Notice {
+                    text: format!("引用原文加载失败：{error}"),
+                    at: state.frame_time,
+                });
+            }
+        }
         WorkerEvent::Core(events) => {
             let mut flags = PumpFlags::default();
             for event in events {
                 match event {
-                    Event::MessageAppended { message, .. } => {
+                    Event::MessageAppended { message, replay } => {
                         state.apply_message_row(&message);
-                        if !message.is_mine && message.state == MessageState::Synced {
-                            flags.mark_read = true;
+                        // replay=true 是 warm-start/远端历史/backfill 的旧消息重放：
+                        // 只更新窗口，不得当新消息触发通知或已读（历史阅读不改 read/unread）。
+                        if !replay && !message.is_mine && message.state == MessageState::Synced {
+                            // task-115：transient quote jump 只读，incoming/结算也不得 markRead。
+                            if state.quote_jump.is_none() {
+                                flags.mark_read = true;
+                            }
                             effects.push(UiEffect::MaybeNotify(message));
                         }
                     }
-                    Event::MessageUpdated { message, .. } => {
+                    Event::MessageUpdated { message, replay } => {
                         state.apply_message_row(&message);
-                        if !message.is_mine && message.state == MessageState::Synced {
+                        if !replay
+                            && !message.is_mine
+                            && message.state == MessageState::Synced
+                            && state.quote_jump.is_none()
+                        {
                             flags.mark_read = true;
+                        }
+                    }
+                    Event::ConversationPreferenceChanged {
+                        conversation_id,
+                        pinned_at,
+                        muted,
+                    } => {
+                        // H5：pref 是 pin/mute 的唯一增量真源；先于 ConversationsChanged。
+                        // 同源更新 Conversation 视图与 CoreMeta.muted（H2 gate 输入），不本地排序，
+                        // 不取消已显示 toast（Q-ENH-01 Windows 降级）。
+                        let view_id = crate::view::view_id(&conversation_id);
+                        if let Some(conversation) = state
+                            .conversations
+                            .iter_mut()
+                            .find(|conversation| conversation.id == view_id)
+                        {
+                            conversation.pinned_at = pinned_at;
+                            conversation.muted = muted;
+                        }
+                        if let Some(meta) = state.core_meta.get_mut(&view_id) {
+                            meta.muted = muted;
                         }
                     }
                     Event::ReadUpdated {
                         conversation_id,
+                        read_seq,
                         unread,
-                        ..
+                        peer,
                     } => {
                         let view_id = crate::view::view_id(&conversation_id);
                         if let Some(conversation) = state
@@ -1008,6 +1370,13 @@ pub(super) fn reduce_worker_event(
                         {
                             conversation.unread = u32::try_from(unread.max(0)).unwrap_or(0);
                         }
+                        // H2：所有 ReadUpdated（含 peer）都交给 gate；只有 peer=false 且
+                        // read_seq>=last_notified_seq 才返回 Cancel。ReadUpdated 不清 dedupe。
+                        effects.push(UiEffect::NotificationReadUpdated {
+                            conversation_id,
+                            read_seq,
+                            peer,
+                        });
                     }
                     Event::MomentCreated { .. }
                     | Event::MomentUpdated { .. }
@@ -1054,7 +1423,8 @@ pub(super) fn reduce_worker_event(
             if flags.moments_refresh {
                 effects.push(UiEffect::RefreshMoments);
             }
-            if flags.mark_read {
+            // 双保险：即便本批中途 quote_jump 才变 Some，也不在 transient 内 markRead。
+            if flags.mark_read && state.quote_jump.is_none() {
                 effects.push(UiEffect::MarkReadSelected);
             }
         }
@@ -1119,6 +1489,34 @@ pub(super) fn reduce_worker_event(
             Err(error) => {
                 effects.push(UiEffect::Notice {
                     text: format!("{error}（可在联系页重试）"),
+                    at: state.frame_time,
+                });
+            }
+        },
+        WorkerEvent::GroupConversation {
+            protocol_id,
+            result,
+        } => match result {
+            Ok(()) => {
+                let view_id = crate::view::view_id(&protocol_id);
+                let name = state
+                    .contact_groups
+                    .iter()
+                    .find(|snapshot| snapshot.view_id == view_id)
+                    .map(|snapshot| snapshot.view.title.clone())
+                    .unwrap_or_else(|| "群聊".to_owned());
+                state.screen = Screen::Shell;
+                state.nav = NavSection::Conversations;
+                state.selected = Some(view_id);
+                effects.push(UiEffect::SelectConversation(view_id));
+                effects.push(UiEffect::Notice {
+                    text: format!("已打开群聊「{name}」"),
+                    at: state.frame_time,
+                });
+            }
+            Err(error) => {
+                effects.push(UiEffect::Notice {
+                    text: format!("{error}（可在联系人页重试）"),
                     at: state.frame_time,
                 });
             }
@@ -1214,6 +1612,201 @@ pub(super) fn reduce_worker_event(
             {
                 reader.content =
                     crate::ui::reader::ReaderContent::Failed("预览加载已取消".to_owned());
+            }
+        }
+        WorkerEvent::AttachmentUploads(uploads) => {
+            state.attachment_uploads = uploads;
+        }
+        WorkerEvent::AttachmentCleanupPreview(result) => {
+            // 只认当前弹窗 loading 时发出的那条 preview request；取消/过期/错配回包一律忽略（无副作用）。
+            let expected = state.attachment_cleanup.as_ref().is_some_and(|dialog| {
+                dialog.phase == AttachmentCleanupPhase::LoadingPreview
+                    && dialog.preview_request == Some(request_id)
+            });
+            if expected {
+                match result {
+                    Ok(preview) => {
+                        // 契约 §7：preview 的 usage 可校准设置「已用/配额」；它包含 pending，
+                        // 不能与 attached-only buckets 相加对比（UI 只展示 server 数字，不计算）。
+                        state.attachment_uploads.usage = preview.usage.clone();
+                        state.attachment_cleanup =
+                            Some(AttachmentCleanupDialog::from_preview(preview));
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = state.attachment_cleanup.as_mut() {
+                            dialog.phase = AttachmentCleanupPhase::PreviewError(error);
+                            dialog.preview_request = None;
+                        }
+                    }
+                }
+            }
+        }
+        WorkerEvent::AttachmentCleanupResult(result) => {
+            // cleanup 回包只认当前 Submitting 且 request id 匹配的这次提交（无重复入队/无过期覆盖）。
+            let expected = state.attachment_cleanup.as_ref().is_some_and(|dialog| {
+                dialog.phase == AttachmentCleanupPhase::Submitting
+                    && dialog.submit_request == Some(request_id)
+            });
+            if expected {
+                match result {
+                    Ok(cleanup) => {
+                        // 成功提示必须用响应 removedFiles/removedBytes（preview→confirm 期间 cutoff 可漂移）；
+                        // 用响应 usage 校准「已用/配额」，然后关闭弹窗。
+                        state.attachment_uploads.usage = cleanup.usage.clone();
+                        state.attachment_cleanup = None;
+                        effects.push(UiEffect::Notice {
+                            text: format!(
+                                "已清理 {} 个附件，释放 {}",
+                                cleanup.removed_files,
+                                crate::attachment_send::format_bytes(cleanup.removed_bytes)
+                            ),
+                            at: state.frame_time,
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = state.attachment_cleanup.as_mut() {
+                            dialog.phase = AttachmentCleanupPhase::SubmitError(error);
+                            dialog.submit_request = None;
+                        }
+                    }
+                }
+            }
+        }
+        WorkerEvent::GroupActionDone {
+            action,
+            group_id,
+            agent_id,
+        } => {
+            use crate::worker::GroupActionKind;
+            let view_id = crate::view::view_id(&group_id);
+            let clear_page = |state: &mut SessionViewState| {
+                if let Some(page) = state.group_info_page.as_mut()
+                    && page.view_id == view_id
+                {
+                    page.submitting = false;
+                    page.error = None;
+                }
+            };
+            match action {
+                GroupActionKind::Create => {
+                    state.group_create = None;
+                    state.nav = NavSection::Conversations;
+                    state.selected = Some(view_id);
+                    effects.push(UiEffect::SelectConversation(view_id));
+                    effects.push(UiEffect::Notice {
+                        text: "群聊已创建".to_owned(),
+                        at: state.frame_time,
+                    });
+                }
+                GroupActionKind::Rename => {
+                    clear_page(state);
+                    effects.push(UiEffect::Notice {
+                        text: "群名已更新".to_owned(),
+                        at: state.frame_time,
+                    });
+                }
+                GroupActionKind::UpdateSettings => {
+                    clear_page(state);
+                    effects.push(UiEffect::Notice {
+                        text: "群聊设置已更新".to_owned(),
+                        at: state.frame_time,
+                    });
+                }
+                GroupActionKind::AddAgent => {
+                    clear_page(state);
+                    let name = agent_id
+                        .as_deref()
+                        .and_then(|id| {
+                            state
+                                .agents
+                                .iter()
+                                .find(|agent| agent.agent_id == id)
+                                .map(|agent| agent.name.clone())
+                        })
+                        .unwrap_or_else(|| "agent".to_owned());
+                    effects.push(UiEffect::Notice {
+                        text: format!("已邀请「{name}」加入群聊"),
+                        at: state.frame_time,
+                    });
+                }
+                GroupActionKind::RemoveMember => {
+                    state.group_remove_confirm = None;
+                    clear_page(state);
+                    let name = agent_id
+                        .as_deref()
+                        .and_then(|id| {
+                            state
+                                .agents
+                                .iter()
+                                .find(|agent| agent.agent_id == id)
+                                .map(|agent| agent.name.clone())
+                        })
+                        .unwrap_or_else(|| "agent".to_owned());
+                    effects.push(UiEffect::Notice {
+                        text: format!("已移除「{name}」"),
+                        at: state.frame_time,
+                    });
+                }
+                GroupActionKind::Dissolve => {
+                    state.group_dissolve_confirm = None;
+                    if state
+                        .group_info_page
+                        .as_ref()
+                        .is_some_and(|page| page.view_id == view_id)
+                    {
+                        state.group_info_page = None;
+                    }
+                    if state.selected == Some(view_id) {
+                        // 快照稍后到达时 `apply_conversations_view` 会选第一个可见会话；
+                        // 先清掉已解散群的选中，避免这一小段窗口继续画它。
+                        state.selected = None;
+                    }
+                    effects.push(UiEffect::Notice {
+                        text: "群聊已解散".to_owned(),
+                        at: state.frame_time,
+                    });
+                }
+            }
+        }
+        WorkerEvent::GroupActionFailed {
+            action,
+            group_id,
+            error,
+            ..
+        } => {
+            use crate::worker::GroupActionKind;
+            if action == GroupActionKind::Create {
+                if let Some(dialog) = state.group_create.as_mut() {
+                    dialog.submitting = false;
+                    dialog.error = Some(error);
+                } else {
+                    effects.push(UiEffect::Notice {
+                        text: error,
+                        at: state.frame_time,
+                    });
+                }
+            } else {
+                let view_id = crate::view::view_id(&group_id);
+                if action == GroupActionKind::Dissolve {
+                    state.group_dissolve_confirm = None;
+                }
+                if action == GroupActionKind::RemoveMember {
+                    state.group_remove_confirm = None;
+                }
+                let mut shown_in_page = false;
+                if let Some(page) = state.group_info_page.as_mut()
+                    && page.view_id == view_id
+                {
+                    page.submitting = false;
+                    page.error = Some(error.clone());
+                    shown_in_page = true;
+                }
+                if !shown_in_page {
+                    effects.push(UiEffect::Notice {
+                        text: error,
+                        at: state.frame_time,
+                    });
+                }
             }
         }
         WorkerEvent::Stopped => {

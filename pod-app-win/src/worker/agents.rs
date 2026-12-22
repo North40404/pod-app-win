@@ -95,6 +95,7 @@ impl Worker {
         &mut self,
         agent_id: String,
         name: String,
+        avatar: Option<String>,
         visibility: Option<String>,
     ) {
         if self.core.is_none() || !self.logged_in {
@@ -124,8 +125,13 @@ impl Worker {
                 self.config.cancel_poll,
                 false,
                 async {
-                    core.update_agent(&agent_id, Some(&name), visibility.as_deref())
-                        .await
+                    core.update_agent(
+                        &agent_id,
+                        Some(&name),
+                        avatar.as_deref(),
+                        visibility.as_deref(),
+                    )
+                    .await
                 },
             )
         };

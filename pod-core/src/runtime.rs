@@ -52,29 +52,65 @@
 //! 事件负载不含 rusqlite/tokio/UI 类型；`Core` 不暴露内部 `Connection` 或可变借用给宿主。
 
 pub mod agents;
+pub mod attachment_download_scheduler;
+pub mod attachment_scheduler;
+pub mod attachment_upload_retry;
 pub mod backfill;
 pub mod command;
 pub mod core;
 pub mod enrollment;
 pub mod event;
+pub mod message_context;
 pub mod net;
+pub mod notification_gate;
 pub mod query;
+pub mod sync_maintenance_scheduler;
 
 pub use agents::{
     AGENT_NAME_MAX_CHARS, AgentAttachState, AgentSummary, DEFAULT_AGENT_NAME,
     DEFAULT_AGENT_VISIBILITY, R1_AGENT_VISIBILITIES, validate_agent_name,
     validate_agent_visibility,
 };
+pub use attachment_download_scheduler::{
+    AUTO_DEFERRED_CAPACITY, AutoDeferredEntry, AutoDeferredQueue, AutoDeferredQueueFull,
+    CancelOutcome, DownloadClass, DownloadKey, DownloadPermit, DownloadScheduler,
+    DownloadSchedulerError, GLOBAL_MAX_IN_FLIGHT, SubscribeAck, SubscribeOrigin, SubscribeOutcome,
+};
+pub use attachment_scheduler::{SchedulerError, UploadClass, UploadPermit, UploadScheduler};
+pub use attachment_upload_retry::{
+    UPLOAD_MAX_ATTEMPTS, UploadFailureResult, UploadRetryPlan, apply_upload_failure,
+    plan_upload_failure, upload_retry_after_ms,
+};
 pub use backfill::{BackfillOutcome, MAX_BACKFILL_PAGES};
 pub use command::Command;
 pub use core::{
-    ATTACHMENTS_CACHE_SUBDIR, AttachmentDownloadHandle, BACKFILL_RECONCILE_INTERVAL, Core,
-    EVENT_QUEUE_LIMIT, MAX_QUERY_LIMIT, attachments_cache_dir,
+    ATTACHMENTS_CACHE_SUBDIR, AttachmentDownloadHandle, AttachmentLimitsSnapshot,
+    AttachmentUploadHandle, BACKFILL_RECONCILE_INTERVAL, Core, EVENT_QUEUE_LIMIT, MAX_QUERY_LIMIT,
+    OlderHistoryOutcome, SYNC_WINDOW_MESSAGES, WarmStartOutcome, attachments_cache_dir,
 };
 pub use enrollment::DeviceEnrollmentInfo;
 pub use event::{Event, SessionState};
+pub use message_context::{
+    ContextMessage, MessageContextFetchOutcome, MessageContextHandle, MessageContextPhase,
+    MessageContextWindow,
+};
 pub use net::{AuthOutcome, LoginOutcome, StoredIdentity};
+pub use notification_gate::{
+    NOTIFICATION_ATTACHMENT_UNNAMED, NOTIFICATION_BODY_MAX_CHARS, NOTIFICATION_EMPTY_BODY,
+    NOTIFICATION_FALLBACK_TITLE, NOTIFICATION_GLOBAL_MAX_PER_SECOND,
+    NOTIFICATION_MESSAGE_MIN_INTERVAL_MS, NOTIFICATION_SEEN_CAPACITY,
+    NOTIFICATION_SENDER_FALLBACK_ACCOUNT, NOTIFICATION_SENDER_FALLBACK_AGENT,
+    NOTIFICATION_SENDER_FALLBACK_SYSTEM, NotificationAction, NotificationContent,
+    NotificationConversation, NotificationGate, NotificationHost, NotificationInput,
+    NotificationMessage, POD_SYSTEM_CONVERSATION_ID, POD_SYSTEM_DEVICE_REQUEST_BODY,
+    POD_SYSTEM_TITLE, notification_key,
+};
 pub use query::{CoreIdentity, Diagnostics, EarlierPage, Query, QueryOutcome, Snapshot};
+pub use sync_maintenance_scheduler::{
+    BackfillDeferReason, BackfillFailReason, SyncAction, SyncEffect, SyncFailureFacts,
+    SyncFailureKind, SyncJobKind, SyncMaintenanceScheduler, SyncPoll, SyncSchedulerConfig,
+    SyncTrigger, WarmCandidate,
+};
 
 /// 默认分页条数（草案 §4.5：50；上限 [`MAX_QUERY_LIMIT`]）。
 pub const DEFAULT_QUERY_LIMIT: u32 = crate::protocol::DEFAULT_PAGE_LIMIT;

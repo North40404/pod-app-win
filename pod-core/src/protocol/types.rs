@@ -1,4 +1,4 @@
-﻿//! 协议 v4 §4（会话与消息）及相邻 DTO 的 serde 类型。
+//! 协议 v4 §4（会话与消息）及相邻 DTO 的 serde 类型。
 //!
 //! 字段名与 `protocol-v4-草案.md` §4 一一对应（camelCase）；可选字段用 `Option`，
 //! 缺省不序列化；未知字段一律忽略（前向兼容）。本模块只做数据映射，不做校验逻辑。
@@ -324,6 +324,10 @@ pub struct MessagePage {
     /// 会话当前最大 `seq`。
     #[serde(default)]
     pub last_seq: i64,
+    /// 服务端当前最小可取 seq（task-2 wire 字段；旧 server 缺省 = None/未知）。
+    /// 只进入 Core 的 remote/window policy；绝不写 local_floor_seq。
+    #[serde(default)]
+    pub retained_from_seq: Option<i64>,
 }
 
 /// `POST /conversations/{id}/read` 请求体（草案 §4.6；仅 app token）。

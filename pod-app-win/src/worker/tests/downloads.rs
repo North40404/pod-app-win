@@ -6,6 +6,8 @@
 
 use super::*;
 
+use pod_core::runtime::{DownloadClass, SubscribeOrigin};
+
 const PNG_ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ID: &str = "11111111111111111111111111111111";
 const ERROR_ID: &str = "22222222222222222222222222222222";
@@ -80,6 +82,7 @@ fn slow_attachment_download_does_not_block_worker_commands() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: PNG_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     wait_until(
@@ -277,6 +280,7 @@ fn stale_cache_epoch_discards_inflight_success_and_error_results() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: PNG_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     wait_until(
@@ -304,6 +308,7 @@ fn stale_cache_epoch_discards_inflight_success_and_error_results() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: ERROR_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     wait_until(
@@ -345,6 +350,7 @@ fn logout_discards_inflight_download_result() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: PNG_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     wait_until(
@@ -459,6 +465,7 @@ fn unauthorized_attachment_download_current_generation_logs_out() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: ERROR_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -498,6 +505,7 @@ fn unauthorized_attachment_download_current_generation_logs_out() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: ERROR_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let after = wait_event(
@@ -590,6 +598,7 @@ fn save_attachment_async_emits_saved_and_cache_hit_download_stays_sync() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: OTHER_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let events = wait_event(
@@ -1159,6 +1168,939 @@ fn cancel_after_bytes_received_but_before_result_poll_discards_completed_downloa
                 .unwrap_or(true),
         "取消后不得写下载目录"
     );
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+// ======================================================================
+// task-70：core DownloadScheduler Windows 适配（auto 水位 / deferred /
+// QueueFull / 同 key 多订阅 / permit 驱动 spawn / cache hit 不占）
+// ======================================================================
+
+/// 生成合法的 32 位小写 hex file id（测试不跨用例依赖真实文件）。
+fn scheduler_test_file_id(prefix: u32, index: u32) -> String {
+    format!("{:032x}", prefix.wrapping_add(index))
+}
+
+#[test]
+fn purpose_class_mapping_and_auto_only_interactive_are_enforced() {
+    use super::downloads::DownloadPurpose;
+
+    assert_eq!(
+        DownloadPurpose::Decode.download_class(),
+        DownloadClass::Interactive
+    );
+    assert_eq!(
+        DownloadPurpose::Preview {
+            name: "notes.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+        }
+        .download_class(),
+        DownloadClass::Interactive
+    );
+    assert_eq!(
+        DownloadPurpose::Download {
+            name: "x.bin".to_owned(),
+        }
+        .download_class(),
+        DownloadClass::ChatAttach
+    );
+    assert_eq!(
+        DownloadPurpose::Save {
+            name: "x.bin".to_owned(),
+        }
+        .download_class(),
+        DownloadClass::ChatAttach
+    );
+
+    let data_dir = unique_temp_dir("downloads-origin-data");
+    let save_dir = unique_temp_dir("downloads-origin-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let file_id = scheduler_test_file_id(0x7c00_0000, 0);
+
+    // AutoPrefetch 只允许 Interactive：Download 是 ChatAttach，必须 InvalidOrigin，
+    // 不建 transfer、不占队列、不发起网络。
+    worker.start_attachment_download(
+        &file_id,
+        DownloadPurpose::Download {
+            name: "auto-invalid.bin".to_owned(),
+        },
+        SubscribeOrigin::AutoPrefetch,
+    );
+    let events = drain_events(&rx);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentDownloadFailed { file_id: id, error, .. }
+                if id == &file_id && error.contains("无效的下载来源")
+        )),
+        "自动来源误用于 ChatAttach 应给可读失败：{events:?}"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 0);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 0);
+    }
+    assert_eq!(worker.downloads.deferred_auto_len(), 0);
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url.ends_with(&format!("/attachments/{file_id}"))),
+        "InvalidOrigin 不得发起网络请求"
+    );
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 一条消息 10 张可见图：1 in-flight + 8 auto waiting + 第 10 个 deferred；
+/// 无用户可见 Failed/QueueFull；完成一个后 deferred 被接纳并最终全部 Ready。
+#[test]
+fn ten_image_auto_prefetch_respects_watermark_then_drains_deferred_without_failure() {
+    let data_dir = unique_temp_dir("downloads-auto10-data");
+    let save_dir = unique_temp_dir("downloads-auto10-save");
+    let cache_dir = pod_core::runtime::attachments_cache_dir(&data_dir);
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let png = crate::attachments::tiny_png_bytes();
+    let ids: Vec<String> = (0..10)
+        .map(|index| scheduler_test_file_id(0x7d00_0000, index))
+        .collect();
+    for _ in &ids {
+        transport.respond_download_chunks(vec![png.clone()], Duration::from_millis(5));
+    }
+    for file_id in &ids {
+        worker.handle_download_attachment_with_origin(file_id, SubscribeOrigin::AutoPrefetch);
+    }
+
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 8);
+        assert_eq!(scheduler.auto_waiting_len(DownloadClass::Interactive), 8);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 0);
+        assert_eq!(scheduler.total_in_flight(), 1);
+    }
+    assert_eq!(worker.downloads.deferred_auto_len(), 1);
+
+    let mut events = drain_events(&rx);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::AttachmentPreviewFailed { .. }
+                | WorkerEvent::Notice(_)
+        )),
+        "auto 水位/推迟不得产生用户可见失败/notice：{events:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_first_ready = false;
+    loop {
+        worker.poll_download_results();
+        events.extend(drain_events(&rx));
+        let ready = events
+            .iter()
+            .filter(|event| matches!(event, WorkerEvent::AttachmentReady { file_id, .. } if ids.contains(file_id)))
+            .count();
+        if !saw_first_ready && ready >= 1 {
+            assert_eq!(
+                worker.downloads.deferred_auto_len(),
+                0,
+                "完成一个后 deferred auto 应被接纳，不再是 deferred"
+            );
+            saw_first_ready = true;
+        }
+        if ready == 10 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 10 张自动图片全部 Ready 超时：ready={ready} deferred={} events={events:?}",
+            worker.downloads.deferred_auto_len()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_first_ready);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, WorkerEvent::AttachmentReady { .. }))
+            .count(),
+        10,
+        "每条 auto 订阅恰一个 AttachmentReady：{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::Notice(_)
+        )),
+        "10 图自动加载全程不得有 Failed/Notice：{events:?}"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.auto_waiting_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.total_in_flight(), 0);
+    }
+    assert_eq!(worker.downloads.deferred_auto_len(), 0);
+    let urls = transport.urls();
+    for file_id in &ids {
+        assert_eq!(
+            urls.iter()
+                .filter(|url| url.ends_with(&format!("/attachments/{file_id}")))
+                .count(),
+            1,
+            "auto 单飞每图只应一次 GET：{file_id}"
+        );
+        assert!(cache_dir.join(file_id).exists(), "成功应写缓存：{file_id}");
+    }
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// auto 水位满 + 1 deferred 时，Explicit 新订阅仍可在剩余 waiting 槽（16-8）内成功；
+/// Explicit 不改变 auto waiting 计数（B9：origin 固定，不做升级/降级）。
+#[test]
+fn explicit_subscription_fits_remaining_waiting_slots_when_auto_watermark_is_full() {
+    let data_dir = unique_temp_dir("downloads-explicit-after-auto-data");
+    let save_dir = unique_temp_dir("downloads-explicit-after-auto-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let png = crate::attachments::tiny_png_bytes();
+    let auto_ids: Vec<String> = (0..10)
+        .map(|index| scheduler_test_file_id(0x7e00_0000, index))
+        .collect();
+    for _ in &auto_ids {
+        transport.respond_download_chunks(vec![png.clone()], Duration::from_millis(400));
+    }
+    for file_id in &auto_ids {
+        worker.handle_download_attachment_with_origin(file_id, SubscribeOrigin::AutoPrefetch);
+    }
+    let explicit_id = scheduler_test_file_id(0x7e00_0000, 10);
+    worker.handle_download_attachment_with_origin(&explicit_id, SubscribeOrigin::Explicit);
+
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 9);
+        assert_eq!(
+            scheduler.auto_waiting_len(DownloadClass::Interactive),
+            8,
+            "Explicit 新订阅不改变 auto 水位计数（B9）"
+        );
+    }
+    assert_eq!(worker.downloads.deferred_auto_len(), 1);
+    let events = drain_events(&rx);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::Notice(_)
+        )),
+        "剩余 waiting 槽内的 Explicit 订阅不得 QueueFull：{events:?}"
+    );
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url.ends_with(&format!("/attachments/{explicit_id}"))),
+        "Explicit 仍 waiting，不得提前发起网络"
+    );
+
+    worker.handle_cancel_all_downloads();
+    let _ = drain_events(&rx);
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// ChatAttach 队列 32 waiting 满：第 34 个 Explicit Download 固定文案失败、原子拒绝；
+/// 取消一个 queued 订阅释放槽后可重提成功（retryable），全程排队项零网络。
+#[test]
+fn explicit_chat_attach_queue_full_is_retryable_and_atomic() {
+    let data_dir = unique_temp_dir("downloads-queuefull-data");
+    let save_dir = unique_temp_dir("downloads-queuefull-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let ids: Vec<String> = (0..34)
+        .map(|index| scheduler_test_file_id(0x7f00_0000, index))
+        .collect();
+    transport.respond_download_chunks(vec![b"slow".to_vec()], Duration::from_secs(2));
+    for file_id in ids.iter().take(33) {
+        worker.handle_download_file_attachment(file_id, "queue-full.bin");
+    }
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 32);
+    }
+
+    worker.handle_download_file_attachment(&ids[33], "queue-full.bin");
+    let events = drain_events(&rx);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::AttachmentDownloadFailed { file_id, error, .. } if file_id == &ids[33] => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("第 34 个 Explicit Download 应发 AttachmentDownloadFailed");
+    assert_eq!(error, "下载队列已满，请稍后再试");
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 32);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 1);
+    }
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url.ends_with(&format!("/attachments/{}", ids[33]))),
+        "QueueFull 原子拒绝：不得发起网络请求"
+    );
+
+    // 取消一个 queued Download 订阅释放 waiting 槽（id[1] 必在 waiting 队列，不应被网络访问）。
+    worker.handle_cancel_attachment_download(&ids[1]);
+    let cancel_events = drain_events(&rx);
+    assert!(
+        cancel_events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentDownloadCancelled { file_id, .. } if file_id == &ids[1]
+        )),
+        "取消 queued 订阅应立即合成取消事件：{cancel_events:?}"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 31);
+    }
+
+    // 重提同一个 Explicit Download：空间已释放，应重新入队而非 QueueFull。
+    worker.handle_download_file_attachment(&ids[33], "queue-full.bin");
+    let retry_events = drain_events(&rx);
+    assert!(
+        !retry_events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentDownloadFailed { file_id, .. } if file_id == &ids[33]
+        )),
+        "释放槽后同请求应可重入：{retry_events:?}"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 32);
+    }
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url.ends_with(&format!("/attachments/{}", ids[33]))),
+        "重提仍在 waiting，不得提前发 HTTP"
+    );
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url.ends_with(&format!("/attachments/{}", ids[1]))),
+        "取消 queued 后不得发起原本等待的 GET"
+    );
+
+    worker.handle_cancel_all_downloads();
+    let _ = drain_events(&rx);
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 同 file 的 Preview（Interactive）+ DownloadFile（ChatAttach）跨类多订阅 join 同一
+/// transfer：只 1 次 HTTP、1 次 cache commit；进度只给 Download 订阅并带其 request_id；
+/// Preview 与 Download 各自收到自己的终态事件。
+#[test]
+fn preview_and_download_subscriptions_share_one_transfer_progress_and_cache() {
+    let data_dir = unique_temp_dir("downloads-multisub-data");
+    let save_dir = unique_temp_dir("downloads-multisub-save");
+    let cache_dir = pod_core::runtime::attachments_cache_dir(&data_dir);
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let file_id = scheduler_test_file_id(0x8000_0000, 0);
+    let text = b"hello preview and download share one transfer";
+    let chunks = vec![
+        text[..5].to_vec(),
+        text[5..15].to_vec(),
+        text[15..25].to_vec(),
+        text[25..].to_vec(),
+    ];
+    transport.respond_download_chunks(chunks, Duration::from_millis(20));
+
+    worker.handle_load_attachment_preview(&file_id, "notes.txt", "text/plain", text.len() as i64);
+    worker.event_request_id = 77;
+    worker.handle_download_file_attachment(&file_id, "notes.txt");
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.total_in_flight(), 1);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 1);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 0);
+        let transfer_id = scheduler.in_flight_ids(DownloadClass::Interactive)[0];
+        assert_eq!(scheduler.subscriber_count(transfer_id), Some(2));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    loop {
+        worker.poll_download_results();
+        events.extend(drain_events(&rx));
+        let preview = events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::AttachmentPreviewReady { file_id: id, .. } if id == &file_id
+            )
+        });
+        let saved = events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::AttachmentSaved { file_id: id, .. } if id == &file_id
+            )
+        });
+        if preview && saved {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 Preview+Download 双终态超时：{events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentPreviewReady { file_id: id, text }
+                if id == &file_id && text == "hello preview and download share one transfer"
+        )),
+        "Preview 应收到文本：{events:?}"
+    );
+    let saved_path = events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::AttachmentSaved {
+                file_id: id,
+                path,
+                request_id,
+            } if id == &file_id => {
+                assert_eq!(*request_id, 77, "Download 回执要带原 request_id");
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .expect("Download 订阅应收到 AttachmentSaved");
+    assert_eq!(
+        std::fs::read(&saved_path).expect("读回保存文件"),
+        text,
+        "保存内容应完整"
+    );
+    assert!(cache_dir.join(&file_id).exists(), "cache commit 应完成");
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentPreviewFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::AttachmentFailed { .. }
+        )),
+        "多订阅 fanout 不应有失败：{events:?}"
+    );
+    let progress_requests: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            WorkerEvent::AttachmentProgress {
+                file_id: id,
+                request_id,
+                ..
+            } if id == &file_id => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !progress_requests.is_empty(),
+        "Download 订阅应收到 transfer 级进度：{events:?}"
+    );
+    assert!(
+        progress_requests.iter().all(|request_id| *request_id == 77),
+        "进度回执必须带 Download 订阅的 request_id：{progress_requests:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::AttachmentReady { .. })),
+        "没有 Decode 订阅，不应发 AttachmentReady：{events:?}"
+    );
+    assert_eq!(
+        transport
+            .urls()
+            .iter()
+            .filter(|url| url.ends_with(&format!("/attachments/{file_id}")))
+            .count(),
+        1,
+        "同 key 多订阅只应一次 HTTP GET"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.total_in_flight(), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 0);
+    }
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 同 (purpose,file) 活跃请求 = join（不 supersede）：两个 Preview 订阅共享 1 个 transfer、
+/// 1 次 HTTP；完成时两个订阅都收到终态。
+#[test]
+fn same_purpose_same_file_joins_existing_subscription_without_supersede() {
+    let data_dir = unique_temp_dir("downloads-same-purpose-data");
+    let save_dir = unique_temp_dir("downloads-same-purpose-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let file_id = scheduler_test_file_id(0x8100_0000, 0);
+    transport.respond_download_chunks(
+        vec![b"same subscription data".to_vec()],
+        Duration::from_millis(20),
+    );
+
+    worker.handle_load_attachment_preview(&file_id, "same.txt", "text/plain", 22);
+    worker.handle_load_attachment_preview(&file_id, "same.txt", "text/plain", 22);
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.total_in_flight(), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 0);
+        let transfer_id = scheduler.in_flight_ids(DownloadClass::Interactive)[0];
+        assert_eq!(
+            scheduler.subscriber_count(transfer_id),
+            Some(2),
+            "同 purpose/file 的第二个活跃请求应 join 同一 transfer，而不是 supersede 或新 transfer"
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    loop {
+        worker.poll_download_results();
+        events.extend(drain_events(&rx));
+        let count = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    WorkerEvent::AttachmentPreviewReady { file_id: id, .. } if id == &file_id
+                )
+            })
+            .count();
+        if count >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "同 key 两个 Preview 订阅都应收到终态：count={count} events={events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        transport
+            .urls()
+            .iter()
+            .filter(|url| url.ends_with(&format!("/attachments/{file_id}")))
+            .count(),
+        1,
+        "join 不得触发第二次 HTTP GET"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentPreviewFailed { .. } | WorkerEvent::AttachmentFailed { .. }
+        )),
+        "join 不应失败：{events:?}"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.total_in_flight(), 0);
+    }
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 同 file 多订阅中先取消 Download（Detached）：只取消该订阅并合成其取消事件；
+/// Preview 仍继续、成功、零重复 HTTP；没有 Download 的 Saved/Failed。
+#[test]
+fn cancelling_one_subscription_keeps_other_subscriber_running() {
+    let data_dir = unique_temp_dir("downloads-detach-data");
+    let save_dir = unique_temp_dir("downloads-detach-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let file_id = scheduler_test_file_id(0x8200_0000, 0);
+    let text = b"preview survives download cancellation";
+    transport.respond_download_chunks(
+        vec![text[..8].to_vec(), text[8..].to_vec()],
+        Duration::from_millis(40),
+    );
+
+    worker.handle_load_attachment_preview(&file_id, "keep.txt", "text/plain", text.len() as i64);
+    worker.event_request_id = 78;
+    worker.handle_download_file_attachment(&file_id, "keep.txt");
+    worker.handle_cancel_attachment_download(&file_id);
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(
+            scheduler.total_in_flight(),
+            1,
+            "取消一个订阅（Detached）不得取消仍在跑的 transfer"
+        );
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 1);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 0);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = drain_events(&rx);
+    loop {
+        worker.poll_download_results();
+        events.extend(drain_events(&rx));
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::AttachmentPreviewReady { file_id: id, .. } if id == &file_id
+            )
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "取消 Download 订阅后 Preview 应继续成功：{events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentDownloadCancelled { file_id: id, request_id }
+                if id == &file_id && *request_id == 78
+        )),
+        "被取消的 Download 订阅应合成本身取消事件：{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentSaved { .. } | WorkerEvent::AttachmentDownloadFailed { .. }
+        )),
+        "Download 订阅已取消，不应再 Saved/Failed：{events:?}"
+    );
+    assert_eq!(
+        transport
+            .urls()
+            .iter()
+            .filter(|url| url.ends_with(&format!("/attachments/{file_id}")))
+            .count(),
+        1,
+        "Detached 取消不得重发网络"
+    );
+    assert!(
+        !save_dir.exists()
+            || std::fs::read_dir(&save_dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+        "取消 Download 订阅后不应写下载目录"
+    );
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.total_in_flight(), 0);
+    }
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 缓存命中（Decode 自动 + Download 文件卡片）同步返回，不进入 DownloadScheduler：
+/// in-flight/waiting/deferred 计数均 0，不占 permit，不发 HTTP。
+#[test]
+fn cache_hit_bypasses_download_scheduler_entirely() {
+    let data_dir = unique_temp_dir("downloads-cachehit-data");
+    let save_dir = unique_temp_dir("downloads-cachehit-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let file_id = scheduler_test_file_id(0x8300_0000, 0);
+    let png = crate::attachments::tiny_png_bytes();
+    worker.cache_attachment_bytes(&file_id, &png);
+    let requests_before = transport.urls().len();
+
+    worker.handle_download_attachment_with_origin(&file_id, SubscribeOrigin::AutoPrefetch);
+    worker.event_request_id = 79;
+    worker.handle_download_file_attachment(&file_id, "cached.png");
+    let events = drain_events(&rx);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::AttachmentReady { file_id: id, .. } if id == &file_id)),
+        "缓存命中应同步解码 Ready：{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentSaved { file_id: id, request_id: 79, .. } if id == &file_id
+        )),
+        "缓存命中应同步保存：{events:?}"
+    );
+    assert_eq!(transport.urls().len(), requests_before, "缓存命中不得联网");
+    assert_eq!(
+        worker.downloads.scheduler().total_in_flight(),
+        0,
+        "缓存命中不得占 in-flight permit"
+    );
+    assert_eq!(
+        worker
+            .downloads
+            .scheduler()
+            .waiting_len(DownloadClass::Interactive),
+        0
+    );
+    assert_eq!(
+        worker
+            .downloads
+            .scheduler()
+            .waiting_len(DownloadClass::ChatAttach),
+        0
+    );
+    assert_eq!(worker.downloads.deferred_auto_len(), 0);
+
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// Explicit Preview 加入 auto-origin waiting transfer：join 同 transfer、不新建 transfer，
+/// auto waiting 计数仍为 8（B9 不因 Explicit join 释放），deferred 仍不误接纳。
+#[test]
+fn explicit_preview_join_of_auto_waiting_keeps_auto_watermark_and_shares_transfer() {
+    let data_dir = unique_temp_dir("downloads-auto-join-data");
+    let save_dir = unique_temp_dir("downloads-auto-join-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let png = crate::attachments::tiny_png_bytes();
+    let auto_ids: Vec<String> = (0..10)
+        .map(|index| scheduler_test_file_id(0x8400_0000, index))
+        .collect();
+    for _ in &auto_ids {
+        transport.respond_download_chunks(vec![png.clone()], Duration::from_secs(2));
+    }
+    for file_id in &auto_ids {
+        worker.handle_download_attachment_with_origin(file_id, SubscribeOrigin::AutoPrefetch);
+    }
+    let target = &auto_ids[1];
+    worker.handle_load_attachment_preview(target, "visible.txt", "text/plain", 10);
+
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 1);
+        assert_eq!(
+            scheduler.waiting_len(DownloadClass::Interactive),
+            8,
+            "Explicit join 不得为同 key 新建 transfer"
+        );
+        assert_eq!(
+            scheduler.auto_waiting_len(DownloadClass::Interactive),
+            8,
+            "B9：Explicit join 不释放 auto waiting 水位"
+        );
+        let waiting = scheduler.waiting_ids(DownloadClass::Interactive);
+        assert_eq!(waiting.len(), 8);
+        assert!(
+            waiting
+                .iter()
+                .any(|transfer_id| scheduler.subscriber_count(*transfer_id) == Some(2)),
+            "目标 auto waiting transfer 应有两个订阅（auto Decode + explicit Preview）"
+        );
+    }
+    assert_eq!(
+        worker.downloads.deferred_auto_len(),
+        1,
+        "auto 水位未释放，deferred auto 应仍在队头等待"
+    );
+    let events = drain_events(&rx);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::AttachmentPreviewFailed { .. }
+                | WorkerEvent::Notice(_)
+        )),
+        "Explicit join auto waiting 不得失败/QueueFull：{events:?}"
+    );
+
+    worker.handle_cancel_all_downloads();
+    let _ = drain_events(&rx);
+    worker.downloads.close();
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&save_dir);
+}
+
+/// 跨类 waiting promotion：ChatAttach waiting transfer 被 Interactive Preview join 后，
+/// 目标 Interactive 槽空 → core 返回的 ack.permits 含该旧 transfer 的 permit；适配器必须
+/// 遍历 permits 并立刻 spawn（不能只看新 transfer）。若漏掉，B 只能等 A 的 on_finished。
+#[test]
+fn ack_permits_from_cross_class_promotion_spawns_waiting_transfer_immediately() {
+    let data_dir = unique_temp_dir("downloads-promote-data");
+    let save_dir = unique_temp_dir("downloads-promote-save");
+    let transport = Arc::new(ScriptTransport::new());
+    let (mut worker, rx) =
+        manual_worker_with_dirs(Arc::clone(&transport), data_dir.clone(), save_dir.clone());
+    login_worker(&mut worker, &transport, &rx);
+    let a = scheduler_test_file_id(0x8500_0000, 0);
+    let b = scheduler_test_file_id(0x8500_0000, 1);
+    // A 占 ChatAttach 在途 2s；B 先 waiting ChatAttach，随后被 Interactive Preview 提升。
+    transport.respond_download_chunks(vec![b"slow-a".to_vec()], Duration::from_secs(2));
+    transport.respond_download_chunks(vec![b"promoted text".to_vec()], Duration::from_millis(20));
+
+    worker.handle_download_file_attachment(&a, "a.bin");
+    assert_eq!(
+        worker
+            .downloads
+            .scheduler()
+            .in_flight_len(DownloadClass::ChatAttach),
+        1
+    );
+    worker.handle_download_file_attachment(&b, "b.txt");
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 1);
+        assert_eq!(scheduler.in_flight_len(DownloadClass::Interactive), 0);
+    }
+
+    worker.handle_load_attachment_preview(&b, "b.txt", "text/plain", 13);
+    {
+        let scheduler = worker.downloads.scheduler();
+        assert_eq!(
+            scheduler.in_flight_len(DownloadClass::Interactive),
+            1,
+            "promotion 命中空位应立即把 B 的 transfer 置 InFlight（ack.permits）"
+        );
+        assert_eq!(scheduler.in_flight_len(DownloadClass::ChatAttach), 1);
+        assert_eq!(scheduler.waiting_len(DownloadClass::ChatAttach), 0);
+        assert_eq!(scheduler.waiting_len(DownloadClass::Interactive), 0);
+        assert_eq!(scheduler.total_in_flight(), 2);
+    }
+    // 必须在 A（2s）完成前看到 B 的 GET：证明确实按 join ack.permits 立刻 spawn。
+    wait_until(
+        Duration::from_millis(800),
+        "promotion permit 应立刻发起 B 的 GET（不等 A on_finished）",
+        || {
+            transport
+                .urls()
+                .iter()
+                .any(|url| url.ends_with(&format!("/attachments/{b}")))
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    loop {
+        worker.poll_download_results();
+        events.extend(drain_events(&rx));
+        let preview = events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::AttachmentPreviewReady { file_id, text }
+                    if file_id == &b && text == "promoted text"
+            )
+        });
+        let saved = events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::AttachmentSaved { file_id, .. } if file_id == &b
+            )
+        });
+        if preview && saved {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "promotion 后 B 的 Preview+Download 双终态超时：{events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::AttachmentPreviewFailed { .. }
+                | WorkerEvent::AttachmentDownloadFailed { .. }
+                | WorkerEvent::AttachmentFailed { .. }
+                | WorkerEvent::Notice(_)
+        )),
+        "promotion 成功路径不应失败：{events:?}"
+    );
+    assert_eq!(
+        transport
+            .urls()
+            .iter()
+            .filter(|url| url.ends_with(&format!("/attachments/{b}")))
+            .count(),
+        1,
+        "promotion 后 B 仍应只 1 次 HTTP"
+    );
+    assert_eq!(
+        worker
+            .downloads
+            .scheduler()
+            .in_flight_len(DownloadClass::Interactive),
+        0,
+        "B 完成后 Interactive 槽应释放"
+    );
+
+    worker.handle_cancel_all_downloads();
+    let _ = drain_events(&rx);
     worker.downloads.close();
     drop(worker);
     let _ = std::fs::remove_dir_all(&data_dir);

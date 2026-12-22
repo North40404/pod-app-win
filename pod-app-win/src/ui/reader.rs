@@ -229,6 +229,9 @@ fn render_text(ui: &mut egui::Ui, theme: &ThemeTokens, text: &str) {
         delivery: DeliveryState::Synced,
         client_msg_id: None,
         message_id: None,
+        reply_to_id: None,
+        reply_to_seq: None,
+        quote_preview: None,
     };
     if text.len() <= rich::parse::MAX_BODY_BYTES {
         let params = ChatListState::params_for_width(width, theme, ui.ctx().pixels_per_point());

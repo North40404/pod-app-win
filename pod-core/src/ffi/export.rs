@@ -14,6 +14,16 @@
 //! AttachmentProgress（interface 9）新增可取消附件下载句柄 `FfiAttachmentDownload`
 //! （`progress` / `cancel` / `waitResult`）、`FfiAttachmentProgress` 与
 //! `startAttachmentDownloadToPath`；旧 `downloadAttachmentToPath` 签名/语义不变；
+//! Profile（interface 10）新增 `updateProfile(nickname, avatar) -> FfiAccountInfo`
+//! （`PATCH /auth/me` 更新本人昵称/头像，至少一项）；其余方法/DTO/事件不变；
+//! AgentAvatar（interface 11）`updateAgent` 新增 `avatar: String?` 参数（None = 不改，
+//! Some("") = 清空，服务端按字节上限校验）；其余方法/DTO/事件不变；
+//! SyncWindow（interface 12）新增 `pendingWarmStarts()` / `warmStartConversation(conversationId)` /
+//! `loadOlderMessages(conversationId, beforeSeq, limit)` 及 FfiPendingWarm /
+//! FfiWarmStartOutcome / FfiOlderHistoryOutcome；其余方法/事件不变；
+//! GroupChat（interface 13）新增 6 个群管理方法（createGroup/renameGroup/updateGroupSettings/
+//! addGroupAgent/removeGroupMember/dissolveGroup）与 FfiGroupSettings/FfiGroupSettingsPatch，
+//! conversation 摘要加 settings（仅 group）、成员加 joinedAt；不新增事件/消息/窗口 API；
 //! 接口升级时 `.so` + Kotlin 绑定需同批重建（checksum 校验）。
 //!
 //! 生成物（Kotlin，包 `com.pod.core`）形态：
@@ -36,6 +46,7 @@
 //!     fun recover(recoverySeed: String, newPassword: String): FfiAuthSession
 //!     fun logout()
 //!     fun wipe()
+//!     fun updateProfile(nickname: String?, avatar: String?): FfiAccountInfo
 //!     fun listDeviceRequests(): List<FfiPendingRequest>
 //!     fun approveDeviceRequest(requestId: String)
 //!     fun rejectDeviceRequest(requestId: String)
@@ -62,15 +73,24 @@
 //!     fun markRead(conversationId: String, readSeq: Long)
 //!     fun setTyping(conversationId: String, typing: Boolean)
 //!     fun backfillConversation(conversationId: String, afterSeq: Long, untilSeq: Long, limit: UInt): FfiBackfillResult
+//!     fun pendingWarmStarts(): List<FfiPendingWarm>
+//!     fun warmStartConversation(conversationId: String): FfiWarmStartOutcome
+//!     fun loadOlderMessages(conversationId: String, beforeSeq: Long, limit: UInt): FfiOlderHistoryOutcome
 //!     fun listAgents(): List<FfiAgentSummary>
 //!     fun createAgent(name: String, visibility: String?): FfiAgentSummary
-//!     fun updateAgent(agentId: String, name: String?, visibility: String?): FfiAgentSummary
+//!     fun updateAgent(agentId: String, name: String?, avatar: String?, visibility: String?): FfiAgentSummary
 //!     fun deleteAgent(agentId: String)
 //!     fun ensureDmAgentConversation(agentId: String): String
 //!     fun listMoments(limit: UInt, cursor: String?): FfiMomentPage
 //!     fun createMoment(text: String, agentId: String?): FfiMoment
 //!     fun updateMoment(momentId: String, text: String): FfiMoment
 //!     fun deleteMoment(momentId: String)
+//!     fun createGroup(name: String, agentIds: List<String>, settings: FfiGroupSettingsPatch?): FfiConversationSummary
+//!     fun renameGroup(groupId: String, name: String): FfiConversationSummary
+//!     fun updateGroupSettings(groupId: String, patch: FfiGroupSettingsPatch): FfiGroupSettings
+//!     fun addGroupAgent(groupId: String, agentId: String): FfiConversationSummary
+//!     fun removeGroupMember(groupId: String, memberKind: String, memberId: String): FfiConversationSummary
+//!     fun dissolveGroup(groupId: String)
 //! }
 //! fun ffiAbiInfo(): FfiAbiInfo
 //! ```
@@ -93,6 +113,8 @@
 //!   **例外**：`downloadAttachmentToPath` 与 `FfiAttachmentDownload.waitResult` 必须走
 //!   **不持 `ffiGate`** 的独立下载通道，否则下载挂起/等待仍会堵住事件泵（M4 §2.2）。
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use futures_util::FutureExt;
@@ -101,6 +123,10 @@ use tokio::sync::watch;
 use crate::db::MessageAnchor;
 use crate::error::CoreError;
 use crate::moments::CreateMomentRequest;
+use crate::runtime::attachment_download_scheduler::{
+    AutoDeferredQueue, CancelOutcome, DownloadClass, DownloadKey, DownloadPermit,
+    DownloadScheduler, DownloadSchedulerError, SubscribeAck, SubscribeOrigin, SubscribeOutcome,
+};
 use crate::runtime::{AttachmentDownloadHandle, Core};
 
 use super::convert::{
@@ -108,13 +134,25 @@ use super::convert::{
     stored_identity_to_ffi,
 };
 use super::dto::{
-    FfiAbiInfo, FfiAgentSummary, FfiAttachmentProgress, FfiAuthSession, FfiBackfillResult,
-    FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo, FfiEvent, FfiLoginResult, FfiMessage,
-    FfiMessagePage, FfiMoment, FfiMomentPage, FfiNewDeviceEnrollment, FfiPendingRequest,
-    FfiStoredIdentity,
+    FfiAbiInfo, FfiAccountInfo, FfiAgentSummary, FfiAttachmentCleanupBucket,
+    FfiAttachmentCleanupPreview, FfiAttachmentCleanupResult, FfiAttachmentInfo,
+    FfiAttachmentLimits, FfiAttachmentProgress, FfiAttachmentUploadRequest,
+    FfiAttachmentUploadView, FfiAttachmentUsage, FfiAuthSession, FfiBackfillResult,
+    FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo, FfiDownloadClass, FfiDownloadOrigin,
+    FfiEvent, FfiGroupSettings, FfiGroupSettingsPatch, FfiLoginResult, FfiMessage,
+    FfiMessageContextWindow, FfiMessagePage, FfiMoment, FfiMomentPage, FfiNewDeviceEnrollment,
+    FfiOlderHistoryOutcome, FfiPendingRequest, FfiPendingWarm, FfiStoredIdentity,
+    FfiWarmStartOutcome,
 };
 use super::error::{FfiError, FfiLocalErrorKind};
+use super::notification::{
+    FfiNotificationAction, FfiNotificationHost, FfiNotificationInput, NotificationGateManager,
+};
 use super::store::{FfiKeyStore, FfiKeyStoreAdapter, FfiSecretStore, FfiSecretStoreAdapter};
+use super::sync_scheduler::{
+    FfiSyncEffect, FfiSyncFailure, FfiSyncPoll, FfiSyncTrigger, SyncSchedulerManager,
+};
+use super::upload::UploadManager;
 
 /// 单次 `poll_events` 的批量上限（core/03 §6.4 / android/05 §3.3：避免一次跨 FFI 拷贝过多）。
 ///
@@ -159,7 +197,49 @@ pub const MAX_POLL_EVENTS: u32 = 256;
 /// `FfiAttachmentDownload`（`progress` / `cancel` / `wait_result`）、`FfiAttachmentProgress`
 /// 与 `FfiCore::start_attachment_download_to_path`；旧 `download_attachment_to_path` 签名/语义/
 /// 错误形态不变；不新增事件；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
-pub const FFI_INTERFACE_VERSION: u32 = 9;
+///
+/// Profile = 10（2026-12-19）：新增 `FfiCore::update_profile(nickname, avatar) -> FfiAccountInfo`
+/// （`PATCH /auth/me` 更新本人昵称/头像；`None` = 不改，至少一项）；不新增事件/DTO；
+/// 旧方法签名/语义不变；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
+///
+/// AgentAvatar = 11（2026-12-19）：`FfiCore::update_agent` 新增 `avatar: Option<String>` 参数
+/// （`None` = 不改；`Some("")` = 清空；trim/长度由服务端按 PATCH /agents/{id} 校验）；
+/// `name`/`avatar`/`visibility` 至少一项；不新增 DTO/事件；`.so` + Kotlin 绑定需同批重建。
+///
+/// SyncWindow = 12（2026-12-19）：新增 `FfiCore::pending_warm_starts()`、
+/// `warm_start_conversation(conversation_id)`、`load_older_messages(conversation_id, before_seq, limit)`
+/// 与 `FfiPendingWarm` / `FfiWarmStartOutcome` / `FfiOlderHistoryOutcome`；不新增事件；
+/// 旧方法签名/语义不变；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
+///
+/// GroupChat = 13（2026-12-20）：新增 `FfiCore::create_group(name, agent_ids, settings)`、
+/// `rename_group(group_id, name)`、`update_group_settings(group_id, patch)`、
+/// `add_group_agent(group_id, agent_id)`、`remove_group_member(group_id, member_kind, member_id)`、
+/// `dissolve_group(group_id)`；新增 `FfiGroupSettings` / `FfiGroupSettingsPatch`；
+/// `FfiConversationSummary.settings`（仅 group）与 `FfiConversationMember.joined_at`；
+/// 不新增事件/消息/窗口 API；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
+/// AttachmentUpload = 14（2026-12-21）：新增 `start_attachment_uploads` / `cancel_attachment_upload` /
+/// `retry_attachment_upload` / `send_text_with_attachments` / `attachment_limits` /
+/// `refresh_attachment_limits` / `attachment_usage` / `refresh_attachment_usage`；
+/// 新增 `FfiAttachmentUploadRequest/View/Error/Limits/Usage` 与
+/// `FfiEvent::AttachmentUploadUpdated`；旧方法（含 send_text/retry_send）不变。
+///
+/// AttachmentCleanup = 15（2026-12-21）：新增 `attachment_cleanup_preview`（GET
+/// /attachments/cleanup-preview）与 `cleanup_attachments(scope)`（POST /attachments/cleanup），
+/// 新增 `FfiAttachmentCleanupBucket` / `FfiAttachmentCleanupPreview` /
+/// `FfiAttachmentCleanupResult`（usage 复用 `FfiAttachmentUsage`）；旧方法/DTO/事件不变。
+///
+/// NotificationRules = 18（2026-12-22，H2）：新增 FfiCore.notification_dispatch（FfiNotificationInput /
+/// FfiNotificationHost / now_ms -> FfiNotificationAction）与 5 个边界类型；共享 NotificationGate
+/// 纯状态机（资格/去重/节流/文案/DeviceRequest/Read 取消）在 runtime::notification_gate；
+/// 不新增 FfiEvent、不持久化。旧方法/DTO/事件不变；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
+///
+/// AttachmentDownloadScheduler = 16（2026-12-22，设计 v0.2）：新增 `FfiDownloadClass` /
+/// `FfiDownloadOrigin` 与 `FfiCore::start_attachment_download_with_class`；新增共享 DownloadManager
+/// （single-flight/多订阅/queued cancel/auto deferred）；`FfiAttachmentDownload` 新增 additive
+/// `ack_processed()`（成功订阅完成 decode/preview/fanout 后释放 permit；drop 兜底 ack）、
+/// `transfer_id()`、`subscription_id()`；旧 start/download wrapper 走同一 manager（ChatAttach+Explicit）
+/// 并保持旧签名/错误形态。旧 DTO/事件不变；`.so` + Kotlin 绑定需同批重建（checksum 校验）。
+pub const FFI_INTERFACE_VERSION: u32 = 19;
 
 /// Android 侧内核门面（Kotlin：`FfiCore`；内部持 `Arc`，Kotlin 侧需 `destroy()`/`use {}` 释放）。
 ///
@@ -177,22 +257,26 @@ pub struct FfiCore {
     inner: Arc<Mutex<Core>>,
     /// 网络/SSE 运行时（2 worker multi-thread；`block_on` 在调用线程上 poll future）。
     runtime: tokio::runtime::Runtime,
+    /// interface 14：附件上传调度/后台任务/事件队列（网络期间不持 Core Mutex）。
+    upload_manager: Arc<UploadManager>,
+    /// interface 16：附件下载调度/单飞/多订阅/commit lane（网络与写盘不持 Core Mutex）。
+    download_manager: Arc<DownloadManager>,
+    /// interface 17：共享 backfill/warm-start 状态机 sidecar（独立 Mutex；不持 Core Mutex 做策略计算）。
+    sync_scheduler: SyncSchedulerManager,
+    /// interface 18：共享通知规则 gate 的 per-FfiCore 内存 sidecar（独立 Mutex；无 I/O）。
+    notification_gate: NotificationGateManager,
 }
 
-/// 一次可取消的附件下载句柄（interface 9；由 `FfiCore::start_attachment_download_to_path` 返回）。
+/// 一次可取消的附件下载**订阅**句柄（interface 9/16；由 start_attachment_download[_with_class] 返回）。
 ///
-/// 采用**进度快照读取**（不引入 Kotlin→Rust 回调）：`progress()` 返回原子更新的最新
-/// [`FfiAttachmentProgress`]，`total=None` 表示响应未提供 `Content-Length`；`cancel()` 幂等、
-/// 任意线程可调；`wait_result()` 阻塞等待最终结果（成功字节数/既有 `FfiError`；取消/代次
-/// 变化均返回 [`FfiError::Cancelled`]）。`wait_result()` **不持 `Mutex<Core>`**，但会阻塞
-/// 调用线程，Kotlin 必须放独立 IO 线程（`Dispatchers.IO`）且**不持 `ffiGate`**。
-/// 丢弃/关闭本对象不隐式取消后台 task；中止请显式调用 `cancel()`。
+/// 一个 transfer 可被多个 subscription 共享（同 key single-flight）：`progress()` 读本订阅快照，
+/// `wait_result()` 阻塞等待本订阅 destination 的写入结果（成功字节数 / FfiError；取消/代次变化
+/// 为 `Cancelled`）。`cancel()` 只取消本订阅；最后一个订阅者取消才中止网络 task。方法名/签名
+/// 保持 interface 9 不变；**不持 Mutex<Core>**，Kotlin 仍需放 IO 线程、不持 ffiGate。
 #[derive(uniffi::Object)]
 pub struct FfiAttachmentDownload {
-    /// 进度/取消/结果共享状态（只碰独立状态锁，不持 `Mutex<Core>`）。
-    state: Arc<AttachmentDownloadState>,
-    /// 取消广播：后台 task 在 `tokio::select!` 中监听，并立即 drop 下载 future。
-    cancel: watch::Sender<bool>,
+    manager: Arc<DownloadManager>,
+    subscription: Arc<DownloadSubscription>,
 }
 
 #[uniffi::export]
@@ -237,10 +321,22 @@ impl FfiCore {
     /// 成功后会清内存会话/停同步并发 `SessionStateChanged(LoggedOut)`；Kotlin 负责排空该事件
     /// 并抑制重复 `CoreEvent.SessionStateChanged`（客户端 N1）。
     pub fn configure_server(&self, base_url: String) -> Result<(), FfiError> {
+        let before = self.server_base_url();
         let mut core = self.lock();
         let entered = self.runtime.enter();
         let result = core.configure_server(&base_url).map_err(FfiError::from);
+        let after = core.config().server.base_url.clone();
         drop(entered);
+        drop(core);
+        let changed = !before
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(after.trim_end_matches('/'));
+        if result.is_ok() && changed {
+            // 换服/换账号：旧 epoch 待发上传全部作废，不能把旧 server fileId 带入新服务。
+            self.upload_manager.dispose();
+            self.download_manager.dispose();
+            self.sync_scheduler.reset();
+        }
         result
     }
 
@@ -283,22 +379,52 @@ impl FfiCore {
         if limit == 0 {
             return Vec::new();
         }
-        let mut core = self.lock();
         let mut out = Vec::new();
-        if let Err(error) = core.apply_pending_sync_events() {
-            out.push(FfiEvent::Error {
-                scope: "sync.apply".to_owned(),
-                message: error.to_string(),
+        #[allow(unused_assignments)]
+        let mut core_events = Vec::new();
+        #[allow(unused_assignments)]
+        let mut auth_lost = false;
+        {
+            let mut core = self.lock();
+            if let Err(error) = core.apply_pending_sync_events() {
+                out.push(FfiEvent::Error {
+                    scope: "sync.apply".to_owned(),
+                    message: error.to_string(),
+                });
+            }
+            // D-BF10：apply 之后做本地缺口对账（内部节流；仅运行/已认证/有监督器且已在线）。
+            if let Err(error) = core.reconcile_backfill_gaps_if_due() {
+                out.push(FfiEvent::Error {
+                    scope: "sync.reconcile".to_owned(),
+                    message: error.to_string(),
+                });
+            }
+            let raw_events = core.poll_events(limit);
+            auth_lost = raw_events.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::runtime::Event::AuthRequired { .. }
+                        | crate::runtime::Event::SessionStateChanged {
+                            state: crate::runtime::SessionState::LoggedOut,
+                            ..
+                        }
+                )
             });
+            core_events = raw_events.into_iter().map(FfiEvent::from).collect();
         }
-        // D-BF10：apply 之后做本地缺口对账（内部节流；仅运行/已认证/有监督器且已在线）。
-        if let Err(error) = core.reconcile_backfill_gaps_if_due() {
-            out.push(FfiEvent::Error {
-                scope: "sync.reconcile".to_owned(),
-                message: error.to_string(),
-            });
+        if auth_lost {
+            // 登出/换服/401 后旧 epoch 上传全部丢弃（旧任务晚到结果不再入新队列）。
+            self.upload_manager.dispose();
+            self.download_manager.dispose();
+            self.sync_scheduler.reset();
         }
-        out.extend(core.poll_events(limit).into_iter().map(FfiEvent::from));
+        out.extend(core_events);
+        // Q11：Ready 超 expiresAt → Expired（先发过期事件再取本批；不自动重传）。
+        self.upload_manager.expire_due();
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend(self.upload_manager.poll_events(remaining));
+        }
         out
     }
 
@@ -307,6 +433,9 @@ impl FfiCore {
     /// 不销毁 tokio runtime（`FfiCore` 被 Kotlin `destroy()`/GC 释放时随之 drop）；
     /// 可重复调用；`isRunning()` 之后为 `false`。
     pub fn shutdown(&self) -> Result<(), FfiError> {
+        self.upload_manager.dispose();
+        self.download_manager.dispose();
+        self.sync_scheduler.reset();
         self.lock().stop().map_err(FfiError::from)
     }
 
@@ -398,8 +527,15 @@ impl FfiCore {
     /// 登出：core 本地清 token/会话、停同步并发 `SessionStateChanged(LoggedOut)`；
     /// 非 401 网络失败仍返回 `Err`（本地登出已完成；Kotlin 抛出并显示 banner，客户端 N2）。
     pub fn logout(&self) -> Result<(), FfiError> {
-        let mut core = self.lock();
-        self.runtime.block_on(core.logout()).map_err(FfiError::from)
+        let result = {
+            let mut core = self.lock();
+            self.runtime.block_on(core.logout()).map_err(FfiError::from)
+        };
+        // 不论网络/logout 成败，本地已登出；旧 epoch 上传不得污染新会话。
+        self.upload_manager.dispose();
+        self.download_manager.dispose();
+        self.sync_scheduler.reset();
+        result
     }
 
     /// 清空本机账号数据（`Core::wipe`）：停同步、清会话/token/已知密钥/入网暂存密钥、
@@ -408,7 +544,28 @@ impl FfiCore {
     ///
     /// Kotlin 随后 `keyStore.clearAll()` / `secretStore.clearAll()`（清 `identity/` 残留）。
     pub fn wipe(&self) -> Result<(), FfiError> {
+        self.upload_manager.dispose();
+        self.download_manager.dispose();
+        self.sync_scheduler.reset();
         self.lock().wipe().map_err(FfiError::from)
+    }
+
+    /// 更新本人资料（`PATCH /auth/me`；`nickname`/`avatar` 至少一个，`None` = 不改）。
+    ///
+    /// 成功返回服务端权威的新 `FfiAccountInfo`，并在 core 内更新/持久化本地 AccountProfile；
+    /// 失败不改本地缓存。服务端校验（昵称 trim/空值回退、头像空串清空、invalid_*）原样经
+    /// FfiError 透传；成功不新增事件（调用方使用返回值刷新界面）。
+    pub fn update_profile(
+        &self,
+        nickname: Option<String>,
+        avatar: Option<String>,
+    ) -> Result<FfiAccountInfo, FfiError> {
+        let mut core = self.lock();
+        let profile = self
+            .runtime
+            .block_on(core.update_profile(nickname.as_deref(), avatar.as_deref()))
+            .map_err(FfiError::from)?;
+        Ok(FfiAccountInfo::from(profile))
     }
 
     // -----------------------------------------------------------------------
@@ -602,6 +759,29 @@ impl FfiCore {
             .map_err(FfiError::from)
     }
 
+    /// 设置/取消置顶（仅本地；不联网；成功发 pref→ConversationsChanged）。
+    pub fn set_conversation_pinned(
+        &self,
+        conversation_id: String,
+        pinned: bool,
+        at_ms: i64,
+    ) -> Result<(), FfiError> {
+        let mut core = self.lock();
+        core.set_conversation_pinned(&conversation_id, pinned, at_ms)
+            .map_err(FfiError::from)
+    }
+
+    /// 设置/取消免打扰（仅本地；不联网；成功发 pref→ConversationsChanged）。
+    pub fn set_conversation_muted(
+        &self,
+        conversation_id: String,
+        muted: bool,
+    ) -> Result<(), FfiError> {
+        let mut core = self.lock();
+        core.set_conversation_muted(&conversation_id, muted)
+            .map_err(FfiError::from)
+    }
+
     /// 清空本机某会话消息（保留会话/游标/水位；服务端消息不动；不联网）。
     ///
     /// 返回删除的消息数；`usize` 在 FFI 边界饱和转换为 `u32`。
@@ -685,7 +865,199 @@ impl FfiCore {
         Ok(FfiMessage::from(row))
     }
 
+    // -----------------------------------------------------------------------
+    // 附件上传（interface 14；attachment-send-contract §5.4）
+    // -----------------------------------------------------------------------
+
+    /// 批量启动聊天附件上传（原子预检 + 入队；立即返回 queued 快照，不等待网络）。
+    ///
+    /// 队列满 → FfiError::Backpressure；本地 file_max/count/quota 超限 → FfiError::Protocol。
+    /// 进度/状态由 FfiEvent::AttachmentUploadUpdated 后续推送；上传任务不持 Core Mutex。
+    pub fn start_attachment_uploads(
+        &self,
+        requests: Vec<FfiAttachmentUploadRequest>,
+    ) -> Result<Vec<FfiAttachmentUploadView>, FfiError> {
+        self.upload_manager.start_batch(requests)
+    }
+
+    /// 取消/移除上传（幂等）：queued 零网络；uploading 取消；ready 进入 cancelled + best-effort DELETE。
+    pub fn cancel_attachment_upload(&self, upload_id: u64) -> Result<(), FfiError> {
+        self.upload_manager.cancel_upload(upload_id)
+    }
+
+    /// Failed → Queued 手动重试（尾部 FIFO、attempt+1）；重验 file size 上限。
+    pub fn retry_attachment_upload(
+        &self,
+        upload_id: u64,
+    ) -> Result<FfiAttachmentUploadView, FfiError> {
+        self.upload_manager.retry_upload(upload_id)
+    }
+
+    /// 发送文本 + 已上传的 chat 附件（interface 14；旧 send_text 不变）。
+    /// 本地已把 draft 附件消费进发送消息（乐观行/outbox 已提交）时释放 per-conv ≤10 草稿名额。
+    ///
+    /// 不联网、不 DELETE server pending（失败消息仍可用本地 row refs 重试）；只移除
+    /// conversation 下给定 uploadIds 中 ready/failed/expired/cancelled 的 manager 项。
+    /// queued/uploading 请先 cancel_attachment_upload；未知/重复 id 幂等。
+    pub fn release_attachment_upload_drafts(
+        &self,
+        conversation_id: String,
+        upload_ids: Vec<u64>,
+    ) -> Result<(), FfiError> {
+        self.upload_manager
+            .release_drafts(&conversation_id, &upload_ids);
+        Ok(())
+    }
+
+    ///
+    /// attachments 只取 kind/fileId/id 作为引用；name/size/mime 仅用于本地乐观行快照，
+    /// 发送成功后以服务端响应回填为准；顺序=传入顺序（应=待发区选择顺序）。
+    pub fn send_text_with_attachments(
+        &self,
+        conversation_id: String,
+        text: String,
+        client_msg_id: String,
+        reply_to_message_id: Option<String>,
+        attachments: Vec<FfiAttachmentInfo>,
+    ) -> Result<FfiMessage, FfiError> {
+        let file_ids: Vec<String> = attachments
+            .iter()
+            .map(|item| item.file_id.clone())
+            .collect();
+        let attachments: Vec<crate::protocol::types::MessageAttachment> =
+            attachments.into_iter().map(Into::into).collect();
+        let row = {
+            let mut core = self.lock();
+            // 分两步：先 prepare（本地校验 + 乐观行/outbox 提交）。prepare 成功即表示这些
+            // Ready 上传项已被本地消息消费 → 立即释放草稿名额（不 DELETE server pending），
+            // 之后即使 HTTP 失败也不占 per-conv ≤10；失败重试仍用本地 row refs。
+            let attempt = core
+                .prepare_send_with_attachments(
+                    &conversation_id,
+                    &text,
+                    &client_msg_id,
+                    reply_to_message_id.as_deref(),
+                    &attachments,
+                )
+                .map_err(FfiError::from)?;
+            self.upload_manager.mark_bound(&conversation_id, &file_ids);
+            match attempt {
+                crate::runtime::core::SendAttempt::Settled(row) => row,
+                crate::runtime::core::SendAttempt::Network {
+                    client,
+                    conversation_id: wire_conversation_id,
+                    request,
+                } => {
+                    let result = self
+                        .runtime
+                        .block_on(client.send_message(&wire_conversation_id, &request));
+                    core.finish_send(&client_msg_id, result)
+                        .map_err(FfiError::from)?
+                }
+            }
+        };
+        Ok(FfiMessage::from(row))
+    }
+
+    /// 缓存的上传限制（无网络；from_server=false 表示协议默认兜底）。
+    pub fn attachment_limits(&self) -> Result<FfiAttachmentLimits, FfiError> {
+        let limits = self.lock().attachment_limits();
+        Ok(FfiAttachmentLimits {
+            file_max_bytes: limits.file_max_bytes,
+            attachment_quota_bytes: limits.attachment_quota_bytes,
+            attachment_pending_ttl_ms: limits.attachment_pending_ttl_ms,
+            max_attachments_per_message: limits.max_attachments_per_message,
+            from_server: limits.from_server,
+        })
+    }
+
+    /// 刷新 /info.limits（GET /info）；成功 from_server=true。
+    pub fn refresh_attachment_limits(&self) -> Result<FfiAttachmentLimits, FfiError> {
+        let mut core = self.lock();
+        let limits = self
+            .runtime
+            .block_on(core.refresh_attachment_limits())
+            .map_err(FfiError::from)?;
+        Ok(FfiAttachmentLimits {
+            file_max_bytes: limits.file_max_bytes,
+            attachment_quota_bytes: limits.attachment_quota_bytes,
+            attachment_pending_ttl_ms: limits.attachment_pending_ttl_ms,
+            max_attachments_per_message: limits.max_attachments_per_message,
+            from_server: limits.from_server,
+        })
+    }
+
+    /// 缓存的上传统计（无缓存为 0；上传成功/GET usage 更新）。
+    pub fn attachment_usage(&self) -> Result<FfiAttachmentUsage, FfiError> {
+        let usage = self.lock().attachment_usage();
+        Ok(FfiAttachmentUsage {
+            used_bytes: usage.used_bytes,
+            quota_bytes: usage.quota_bytes,
+            file_count: usage.file_count,
+        })
+    }
+
+    /// REFRESH GET /attachments/usage（服务端权威）并更新缓存。
+    pub fn refresh_attachment_usage(&self) -> Result<FfiAttachmentUsage, FfiError> {
+        let mut core = self.lock();
+        let usage = self
+            .runtime
+            .block_on(core.refresh_attachment_usage())
+            .map_err(FfiError::from)?;
+        Ok(FfiAttachmentUsage {
+            used_bytes: usage.used_bytes,
+            quota_bytes: usage.quota_bytes,
+            file_count: usage.file_count,
+        })
+    }
+
     /// 上报已读（本地推进 + 上报；`ReadUpdated` / `ConversationChanged` 由后续事件/合成给出）。
+    /// GET /attachments/cleanup-preview（interface 15；app token）。
+    ///
+    /// 返回 server 权威 preview（buckets 固定顺序 + cutoffAt + 最新 usage）；成功后
+    /// usage 已回写 core cache（随后 attachment_usage() 可见）。无 preview 本地缓存。
+    pub fn attachment_cleanup_preview(&self) -> Result<FfiAttachmentCleanupPreview, FfiError> {
+        let mut core = self.lock();
+        let preview = self
+            .runtime
+            .block_on(core.attachment_cleanup_preview())
+            .map_err(FfiError::from)?;
+        Ok(FfiAttachmentCleanupPreview {
+            cutoff_at: preview.cutoff_at,
+            buckets: preview
+                .buckets
+                .into_iter()
+                .map(|bucket| FfiAttachmentCleanupBucket {
+                    scope: bucket.scope,
+                    file_count: bucket.file_count,
+                    bytes: bucket.bytes,
+                })
+                .collect(),
+            usage: attachment_usage_to_ffi(&preview.usage),
+        })
+    }
+
+    /// POST /attachments/cleanup（interface 15；scope 严格 token）。
+    ///
+    /// 非法 scope → FfiError::Protocol 400 invalid_request（零网络）；成功响应 usage 回写
+    /// core cache。重复清理由 server 幂等返回 removed=0；不改本地消息/附件引用。
+    pub fn cleanup_attachments(
+        &self,
+        scope: String,
+    ) -> Result<FfiAttachmentCleanupResult, FfiError> {
+        let mut core = self.lock();
+        let result = self
+            .runtime
+            .block_on(core.cleanup_attachments(&scope))
+            .map_err(FfiError::from)?;
+        Ok(FfiAttachmentCleanupResult {
+            scope: result.scope,
+            removed_files: result.removed_files,
+            removed_bytes: result.removed_bytes,
+            usage: attachment_usage_to_ffi(&result.usage),
+        })
+    }
+
     pub fn mark_read(&self, conversation_id: String, read_seq: i64) -> Result<(), FfiError> {
         let mut core = self.lock();
         self.runtime
@@ -734,121 +1106,233 @@ impl FfiCore {
     }
 
     // -----------------------------------------------------------------------
+    // 同步窗口 / warm-start（task-4；FFI interface 12）
+    // -----------------------------------------------------------------------
+
+    /// 待 warm-start 的会话窗口状态（core 是唯一 owner；host 只读，不自行重算 gap/水位）。
+    ///
+    /// 返回值来自 `Core::pending_warm_starts()`（只含 state=warm_pending）；元素为
+    /// FfiPendingWarm：conversationId / targetSeq / generation / serverRetainedFromSeq? /
+    /// remoteHasMore? / updatedAt。列表按 conversation_id 升序；空列表 = 无待办。
+    pub fn pending_warm_starts(&self) -> Result<Vec<FfiPendingWarm>, FfiError> {
+        let core = self.lock();
+        let rows = core.pending_warm_starts().map_err(FfiError::from)?;
+        Ok(rows.into_iter().map(FfiPendingWarm::from).collect())
+    }
+
+    /// 对一个 warm_pending 会话执行 latest 一页 warm-start（core `GET messages?limit=200`）。
+    ///
+    /// 成功原子替换窗口并返回 FfiWarmStartOutcome（逐字段见 DTO）；`stale=true` 表示 await
+    /// 期间 window_state/generation 已变、迟回包未写入（其余字段为 0/None 占位）。
+    /// 失败沿用 FfiError；仅 AuthRequired 会走 core 的 note_net_error；不发新事件。
+    pub fn warm_start_conversation(
+        &self,
+        conversation_id: String,
+    ) -> Result<FfiWarmStartOutcome, FfiError> {
+        let mut core = self.lock();
+        let outcome = self
+            .runtime
+            .block_on(core.warm_start_conversation(&conversation_id))
+            .map_err(FfiError::from)?;
+        Ok(FfiWarmStartOutcome::from(outcome))
+    }
+
+    /// 显式按需回源更早一页（`GET messages?beforeSeq`；不等价于本地 messagesBefore）。
+    ///
+    /// `before_seq >= 1`、`limit <= MAX_QUERY_LIMIT` 由 core 校验；成功返回
+    /// FfiOlderHistoryOutcome（含独立 serverHasMore / retainedFromSeq，不修改 recv/synced/read）。
+    /// 401 走 core 的统一 AuthRequired 出口；其余错误原样透传。
+    pub fn load_older_messages(
+        &self,
+        conversation_id: String,
+        before_seq: i64,
+        limit: u32,
+    ) -> Result<FfiOlderHistoryOutcome, FfiError> {
+        let mut core = self.lock();
+        let outcome = self
+            .runtime
+            .block_on(core.load_older_messages(&conversation_id, before_seq, limit))
+            .map_err(FfiError::from)?;
+        Ok(FfiOlderHistoryOutcome::from(outcome))
+    }
+
+    /// 历史引用只读上下文窗口（sync FFI；core 两阶段锁外 fetch，≤2 GET）。
+    ///
+    /// 网络期间不持 Core 锁/不占 Kotlin ffiGate；AuthRequired 由 core 统一出口 Err；
+    /// after 非 auth 失败返回 partial。
+    pub fn read_message_context(
+        &self,
+        conversation_id: String,
+        target_message_id: String,
+        target_seq: i64,
+        limit: u32,
+    ) -> Result<FfiMessageContextWindow, FfiError> {
+        let handle = {
+            let core = self.lock();
+            core.begin_message_context(&conversation_id, &target_message_id, target_seq, limit)
+                .map_err(FfiError::from)?
+        };
+        let outcome = self.runtime.block_on(handle.fetch());
+        let mut core = self.lock();
+        let window = core
+            .finish_message_context(&handle, outcome)
+            .map_err(FfiError::from)?;
+        Ok(FfiMessageContextWindow::from(window))
+    }
+
+    // -----------------------------------------------------------------------
+    // 群聊一期管理（group-chat-contract v1 §4；FFI interface 13）
+    // -----------------------------------------------------------------------
+
+    /// 建群（`POST /groups`；请求者 account 自动 owner；settings 缺省时仅发送 name/agentIds）。
+    ///
+    /// 成功写回服务端返回的 group（title/members/settings 单一真源）并 emit 既有
+    /// `ConversationsChanged`；返回写回后的会话摘要（含 group settings / joinedAt）。
+    /// 权限/校验（群名、agent 归属、人数、开关）只在 server，FFI/core 不复制。
+    pub fn create_group(
+        &self,
+        name: String,
+        agent_ids: Vec<String>,
+        settings: Option<FfiGroupSettingsPatch>,
+    ) -> Result<FfiConversationSummary, FfiError> {
+        let mut core = self.lock();
+        let conversation = self
+            .runtime
+            .block_on(core.create_group(&name, &agent_ids, settings.map(Into::into)))
+            .map_err(FfiError::from)?;
+        conversation_summary(&core, conversation)
+    }
+
+    /// 改群名（`PATCH /groups/{gid}`）；成功返回写回后的会话摘要（含 settings/members）。
+    pub fn rename_group(
+        &self,
+        group_id: String,
+        name: String,
+    ) -> Result<FfiConversationSummary, FfiError> {
+        let mut core = self.lock();
+        let conversation = self
+            .runtime
+            .block_on(core.rename_group(&group_id, &name))
+            .map_err(FfiError::from)?;
+        conversation_summary(&core, conversation)
+    }
+
+    /// 改群设置（`PATCH /groups/{gid}/settings`）；patch 至少一项（空 patch 由 server 400）。
+    ///
+    /// 返回 server 回填的三字段完整快照（core 已写本地 settings_json，单一来源）。
+    pub fn update_group_settings(
+        &self,
+        group_id: String,
+        patch: FfiGroupSettingsPatch,
+    ) -> Result<FfiGroupSettings, FfiError> {
+        let mut core = self.lock();
+        let settings = self
+            .runtime
+            .block_on(core.update_group_settings(&group_id, patch.into()))
+            .map_err(FfiError::from)?;
+        Ok(FfiGroupSettings::from(settings))
+    }
+
+    /// 加自己的 agent（`POST /groups/{gid}/members`；校验/归属在 server）。
+    /// 成功返回写回后的会话摘要（成员含 joinedAt；settings 来自本地单一来源）。
+    pub fn add_group_agent(
+        &self,
+        group_id: String,
+        agent_id: String,
+    ) -> Result<FfiConversationSummary, FfiError> {
+        let mut core = self.lock();
+        let conversation = self
+            .runtime
+            .block_on(core.add_group_agent(&group_id, &agent_id))
+            .map_err(FfiError::from)?;
+        conversation_summary(&core, conversation)
+    }
+
+    /// 移除群成员（`DELETE /groups/{gid}/members/{memberKind}/{memberId}`；一期仅 agent）。
+    /// 成功返回写回后的会话摘要（被移除成员不再出现；历史消息保留）。
+    pub fn remove_group_member(
+        &self,
+        group_id: String,
+        member_kind: String,
+        member_id: String,
+    ) -> Result<FfiConversationSummary, FfiError> {
+        let mut core = self.lock();
+        let conversation = self
+            .runtime
+            .block_on(core.remove_group_member(&group_id, &member_kind, &member_id))
+            .map_err(FfiError::from)?;
+        conversation_summary(&core, conversation)
+    }
+
+    /// 解散群（`POST /groups/{gid}/dissolve`，无 body）；成功隐藏本地群、清 window pending，
+    /// emit 既有 `ConversationsChanged`，返回 `()`。
+    pub fn dissolve_group(&self, group_id: String) -> Result<(), FfiError> {
+        let mut core = self.lock();
+        self.runtime
+            .block_on(core.dissolve_group(&group_id))
+            .map_err(FfiError::from)
+    }
+
+    // -----------------------------------------------------------------------
     // 附件（M3；1.0 只收不发：下载到宿主指定路径，不跨 FFI 传大字节）
     // -----------------------------------------------------------------------
 
-    /// 下载聊天附件 `GET /attachments/{fileId}` 并原子写入 `dest_path`，返回写入字节数。
+    /// 旧 blocking 下载入口（interface 4 保留）：委托共享 DownloadManager 的
+    /// `ChatAttach + Explicit` subscription 并阻塞等待结果（旧语义；不持 Core 锁）。
     ///
-    /// 契约：`docs/pod-app-android/14-M4契约.md` §2.2（下载异步化）与
-    /// `11-M2收尾与M3契约.md` §ATT-1。
-    ///
-    /// # 锁与并发（M4 §2.2）
-    ///
-    /// - **网络 I/O 与写盘期间不持 `Mutex<Core>`**：短锁 `begin_attachment_download` 校验
-    ///   `fileId`/运行/网络/token 并取 `AttachmentDownloadHandle`（克隆 `ApiClient` + 捕获
-    ///   认证代次）→ 释锁 → `runtime.block_on(handle.download(file_id))` → 成功再短锁核对
-    ///   代次 → 锁外 `write_attachment_atomically`。下载挂起期间其它 FFI 命令 / `pollEvents` /
-    ///   发送 / 刷新 / backfill 均可正常拿锁执行；
-    /// - **Kotlin 侧也不得持 `ffiGate`** 调用本方法（独立下载通道；Android 侧改造不在本 crate）。
-    ///
-    /// # 语义（保持既有错误形态/原子写）
-    ///
-    /// - 只接受 32 位小写 hex `fileId`（core 校验；非法 → `Protocol(400 invalid_request)`）；
-    /// - `dest_path` 由宿主提供且父目录必须已存在；只在成功后把临时文件 rename 到目标，
-    ///   失败不留半成品。IO 失败 → `Local(Storage)`；不新增错误变体；
-    /// - 结果按**认证代次**（`AuthSession::generation`）收口：
-    ///   - 成功但代次已变（下载期间登出/换服/重登）→ 不写目标文件，返回 [`FfiError::Cancelled`]；
-    ///   - 失败且代次已变 → 丢弃旧结果（不 `note_net_error`、不清新 token、不发事件），
-    ///     返回 [`FfiError::Cancelled`]；
-    ///   - 失败且代次未变 → 短锁 `finish_attachment_download_error` 走既有
-    ///     `note_net_error("net.attachment", …)`：401 清 token/停同步/发 `Event::AuthRequired`
-    ///     并返回 `AuthRequired`；非 401（404/Transport/5xx…）入队
-    ///     `Event::Error{scope:"net.attachment"}` 并返回对应 `FfiError`；
-    /// - 前置校验失败（非法 fileId / 未配置网络 / 未登录）在准备句柄时直接返回对应
-    ///   `FfiError`（不联网；其中"已 configure 未登录" → `AuthRequired(login_required)`）。
+    /// 前置校验/错误形态/原子写保持旧口径；并发/单飞/队列由 download scheduler 统一管理。
     pub fn download_attachment_to_path(
         &self,
         file_id: String,
         dest_path: String,
     ) -> Result<u64, FfiError> {
-        // 1) 短锁准备句柄（校验 + 克隆 ApiClient + 捕获认证代次）；之后立刻释放 core 锁。
-        let handle = {
-            let mut core = self.lock();
-            core.begin_attachment_download(&file_id)
-                .map_err(FfiError::from)?
-        };
-        let generation = handle.generation();
-
-        // 2) 锁外网络 I/O（不持 Mutex<Core>）：挂起期间事件泵/其它命令照常。
-        let bytes = match self.runtime.block_on(handle.download(&file_id)) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                // 3) 失败回 core（短锁）：仅代次未变才走统一 note_net_error 出口；
-                //    代次已变（登出/换服/重登）→ 丢弃，返回 Cancelled，不污染新会话。
-                return Err(finish_attachment_download_failure(
-                    &self.inner,
-                    generation,
-                    error,
-                ));
-            }
-        };
-
-        // 4) 成功：短锁核对认证代次 → 锁外原子写盘（临时文件 → rename；失败不留半成品）。
-        finish_attachment_download_success(&self.inner, generation, &dest_path, &bytes)
+        let handle = self.download_manager.start(
+            file_id,
+            dest_path,
+            DownloadClass::ChatAttach,
+            SubscribeOrigin::Explicit,
+        )?;
+        handle.wait_result()
     }
 
-    /// 启动一次**可取消、可读进度**的附件下载到 `dest_path`（interface 9）。
+    /// 启动一次可取消、可读进度的附件下载（interface 9 兼容 wrapper）。
     ///
-    /// # 设计与线程
-    ///
-    /// - 采用「可取消句柄 + 原子进度快照」：不引入 Kotlin→Rust 进度回调（避免跨 FFI
-    ///   回调重入/异常传播）；Kotlin 通过 [`FfiAttachmentDownload::progress`] 读
-    ///   [`FfiAttachmentProgress`]（`received` 单调，`total` 未知为 `None`），通过
-    ///   [`FfiAttachmentDownload::cancel`] 请求取消；
-    /// - 本方法**同步完成与旧 `download_attachment_to_path` 相同的前置校验/错误**（非法
-    ///   `file_id` / 未配置网络 / 未登录等，不联网），短锁 `begin_attachment_download` 后
-    ///   立即返回；网络下载与原子写盘在 `FfiCore` 自有 runtime 后台 task 完成，期间
-    ///   **不持 `Mutex<Core>`**（只在失败收口与成功前代次核对时短锁）；
-    /// - 取消通过 `tokio::sync::watch` 在 `tokio::select!` 中 drop 下载 future 实现；
-    ///   写盘提交前生效 → 不写目标/不留 `.podpart`，`wait_result` 返回
-    ///   [`FfiError::Cancelled`]（不新增错误变体）；认证代次变化（登出/换服/重登）同样返回
-    ///   `Cancelled` 且不写盘。失败仍经 `finish_attachment_download_error` 走既有
-    ///   `note_net_error("net.attachment", …)` 出口；
-    /// - [`FfiAttachmentDownload::wait_result`] 阻塞等待结果，**不持 Core 锁**；Kotlin 必须
-    ///   放独立 IO 线程（`Dispatchers.IO`）并**不持 `ffiGate`**（与旧方法同一独立下载通道）。
-    ///   `progress`/`cancel` 线程安全、随时可调；写盘已开始后到达的 `cancel` 视为晚到
-    ///   （以 `wait_result` 最终结果为准）；结果可重复读取（幂等）。
+    /// 委托共享 DownloadManager；默认 class=`ChatAttach`、origin=`Explicit`（旧签名/返回类型不变）。
+    /// 同一个 `file_id` 的后续调用会 single-flight join 同一 transfer；`cancel()` 只取消本订阅。
     pub fn start_attachment_download_to_path(
         &self,
         file_id: String,
         dest_path: String,
     ) -> Result<Arc<FfiAttachmentDownload>, FfiError> {
-        // 1) 短锁：与旧方法一致的同步前置校验并取句柄（不联网/不写盘）。
-        let handle = {
-            let mut core = self.lock();
-            core.begin_attachment_download(&file_id)
-                .map_err(FfiError::from)?
-        };
-        let generation = handle.generation();
+        self.download_manager.start(
+            file_id,
+            dest_path,
+            DownloadClass::ChatAttach,
+            SubscribeOrigin::Explicit,
+        )
+    }
 
-        // 2) 独立共享状态 + 取消广播；返回句柄后后台 task 在 FfiCore runtime 执行。
-        let state = Arc::new(AttachmentDownloadState::default());
-        let (cancel, cancel_rx) = watch::channel(false);
-        let core_state = Arc::clone(&self.inner);
-        let task_state = Arc::clone(&state);
-        let guard_state = Arc::clone(&state);
-        let task = async move {
-            let task = std::panic::AssertUnwindSafe(run_attachment_download_task(
-                core_state, handle, generation, file_id, dest_path, task_state, cancel_rx,
-            ));
-            if FutureExt::catch_unwind(task).await.is_err() {
-                guard_state.finish(Err(FfiError::Internal {
-                    incident_id: "ffi-attachment-download-panic".to_owned(),
-                }));
-            }
-        };
-        spawn_attachment_download_task(&self.runtime, Arc::clone(&state), task);
-        Ok(Arc::new(FfiAttachmentDownload { state, cancel }))
+    /// interface 16：带调度类/来源的附件下载订阅入口。
+    ///
+    /// - class：Interactive / ChatAttach / DriveBulk；origin：Explicit / AutoPrefetch。
+    /// - AutoPrefetch 超 auto 水位/总 waiting 满：不抛 QueueFull，manager 内部 deferred 队列后返回
+    ///   handle（progress=0；wait_result 在容量恢复/重试后成功）；deferred 队列满时 caller 收到
+    ///   Backpressure 且自动调用方必须静默 skip（不 Failed、不弹错）。
+    /// - Explicit 队列满：FfiError::Backpressure（Android 显示「下载队列已满，请稍后再试」）。
+    /// - 同 key 多订阅共享一次网络/进度/结果；最后一个订阅者 cancel 才中止 transfer。
+    pub fn start_attachment_download_with_class(
+        &self,
+        file_id: String,
+        dest_path: String,
+        download_class: FfiDownloadClass,
+        download_origin: FfiDownloadOrigin,
+    ) -> Result<Arc<FfiAttachmentDownload>, FfiError> {
+        self.download_manager.start(
+            file_id,
+            dest_path,
+            download_class.into(),
+            download_origin.into(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -879,17 +1363,26 @@ impl FfiCore {
         Ok(FfiAgentSummary::from(agent))
     }
 
-    /// 更新 agent（`name`/`visibility` 均可空，空表示不改）。
+    /// 更新 agent（`name`/`avatar`/`visibility` 均可空，空表示不改；至少一项）。
+    ///
+    /// `avatar`: `None` = 不改，`Some("")` = 清空；不本地 trim/校验长度（服务端权威，
+    /// 失败返回 invalid_avatar），成功返回更新后的 FfiAgentSummary（含新 avatar）。
     pub fn update_agent(
         &self,
         agent_id: String,
         name: Option<String>,
+        avatar: Option<String>,
         visibility: Option<String>,
     ) -> Result<FfiAgentSummary, FfiError> {
         let mut core = self.lock();
         let agent = self
             .runtime
-            .block_on(core.update_agent(&agent_id, name.as_deref(), visibility.as_deref()))
+            .block_on(core.update_agent(
+                &agent_id,
+                name.as_deref(),
+                avatar.as_deref(),
+                visibility.as_deref(),
+            ))
             .map_err(FfiError::from)?;
         Ok(FfiAgentSummary::from(agent))
     }
@@ -977,37 +1470,1240 @@ impl FfiCore {
             .map_err(FfiError::from)?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // H1 sync maintenance scheduler (interface 17; pure state machine in FFI sidecar)
+    // -----------------------------------------------------------------------
+
+    /// 新 BackfillNeeded 缺口（host 只转发 core 事件；不自行建 queue）。
+    pub fn sync_scheduler_enqueue_backfill(
+        &self,
+        conversation_id: String,
+        after_seq: i64,
+        until_seq: i64,
+    ) {
+        self.sync_scheduler
+            .enqueue_backfill(conversation_id, after_seq, until_seq);
+    }
+
+    /// 刷新 warm 候选快照（core pendingWarmStarts 顺序；只取 conversationId/generation）。
+    pub fn sync_scheduler_update_warm_candidates(&self, candidates: Vec<FfiPendingWarm>) {
+        self.sync_scheduler.update_warm_candidates(candidates);
+    }
+
+    /// UI 可见会话 hint / 当前前台会话。
+    pub fn sync_scheduler_hint_warm_start(&self, conversation_id: String, foreground: bool) {
+        self.sync_scheduler
+            .hint_warm_start(conversation_id, foreground);
+    }
+
+    /// 状态触发：Online/Offline/SyncStateChanged/RefreshSucceeded/AuthSucceeded。
+    pub fn sync_scheduler_on_trigger(&self, trigger: FfiSyncTrigger) {
+        self.sync_scheduler.on_trigger(trigger);
+    }
+
+    /// 取至多一个 single-lane action 或最早 wake 时刻（nowMs 为 host 单调时间）。
+    pub fn sync_scheduler_next(&self, now_ms: u64) -> FfiSyncPoll {
+        self.sync_scheduler.next(now_ms)
+    }
+
+    /// 报告 backfill 成功结果（四个 report 全部带 nowMs；retry/wake 以此刻计算）。
+    pub fn sync_scheduler_report_backfill(
+        &self,
+        job_id: u64,
+        now_ms: u64,
+        result: FfiBackfillResult,
+    ) -> Vec<FfiSyncEffect> {
+        self.sync_scheduler.report_backfill(job_id, now_ms, result)
+    }
+
+    /// 报告 backfill 失败 facts（host 只搬运；classify/retry/terminal 由 scheduler 决定）。
+    pub fn sync_scheduler_report_backfill_error(
+        &self,
+        job_id: u64,
+        now_ms: u64,
+        failure: FfiSyncFailure,
+    ) -> Vec<FfiSyncEffect> {
+        self.sync_scheduler
+            .report_backfill_error(job_id, now_ms, failure)
+    }
+
+    /// 报告 warm-start 成功/stale 结果（保留 lastSeq/stale 供 crop/promote）。
+    pub fn sync_scheduler_report_warm(
+        &self,
+        job_id: u64,
+        now_ms: u64,
+        result: FfiWarmStartOutcome,
+    ) -> Vec<FfiSyncEffect> {
+        self.sync_scheduler.report_warm(job_id, now_ms, result)
+    }
+
+    /// 报告 warm-start 失败 facts（transient/terminal/NotReady/Cancelled/Auth 由 scheduler 分类）。
+    pub fn sync_scheduler_report_warm_error(
+        &self,
+        job_id: u64,
+        now_ms: u64,
+        failure: FfiSyncFailure,
+    ) -> Vec<FfiSyncEffect> {
+        self.sync_scheduler
+            .report_warm_error(job_id, now_ms, failure)
+    }
+
+    /// 清空 scheduler 全部内存状态（host 登录成功路径的唯一 reset；FFI 生命周期点为兜底）。
+    pub fn sync_scheduler_reset(&self) {
+        self.sync_scheduler.reset();
+    }
+
+    // -----------------------------------------------------------------------
+    // H2 notification rules (interface 18; pure NotificationGate sidecar)
+    // -----------------------------------------------------------------------
+
+    /// Shared notification rules (pure NotificationGate in runtime::notification_gate).
+    ///
+    /// Dispatch every relevant CoreEvent in the same ordered stream as messages/session state:
+    /// MessageAppended / DeviceRequest / ReadUpdated, plus Reset at session boundaries. Reset
+    /// must happen before later messages of the new/old session; do not reset from an independent
+    /// sessionState collector (A1). The gate owns only in-memory dedupe/throttle state; no I/O,
+    /// no persistence. now_ms is a host monotonic millisecond clock used only for message throttle.
+    /// Returned content strings are canonical; Android must not rebuild copy. FfiCore state lives
+    /// in the per-instance notification_gate sidecar and is cleared only by a Reset input.
+    pub fn notification_dispatch(
+        &self,
+        input: FfiNotificationInput,
+        host: FfiNotificationHost,
+        now_ms: u64,
+    ) -> FfiNotificationAction {
+        self.notification_gate.dispatch(input, host, now_ms)
+    }
 }
 
 #[uniffi::export]
 impl FfiAttachmentDownload {
-    /// 最新进度快照（线程安全；`total=None` 表示响应未提供 Content-Length）。
-    ///
-    /// `received` 单调不减（只在更大的 `received` 到来时推进）；下载成功后的最终值等于
-    /// `wait_result` 返回的写入字节数。随时可调，不持 `Mutex<Core>`。
+    /// 最新进度快照（线程安全；total=None 表示响应未提供 Content-Length）。响应快照共享 transfer 级进度；
+    /// 新订阅加入 in-flight transfer 时从当前 transfer 进度开始；完成后不再变化。
     pub fn progress(&self) -> FfiAttachmentProgress {
-        self.state.progress()
+        self.subscription.state.progress()
     }
 
-    /// 请求取消（幂等、非阻塞、可在任意线程调用）。
-    ///
-    /// 在写盘提交前生效 → 不写目标/不留 `.podpart`，`wait_result` 返回
-    /// [`FfiError::Cancelled`]；在 `wait_result` 等待前/等待中调用均有效。若下载已进入
-    /// 写盘提交，取消晚到（以 `wait_result` 最终结果为准）。重复调用无副作用。
+    /// 取消本订阅（幂等、非阻塞、任意线程可调）：只移除本 subscription 的 interest；最后一个订阅者取消
+    /// 才取消网络 task。queued/deferred 取消零网络；in-flight 由 cancel token 中止（permit 等 task 退出
+    /// 才在 on_finished 释放）。返回后本订阅 wait_result 为 Cancelled（迟到的 commit 已完成除外）。
     pub fn cancel(&self) {
-        self.state.request_cancel();
-        let _ = self.cancel.send(true);
+        self.manager.cancel_subscription(&self.subscription);
     }
 
-    /// 阻塞等待下载结果：成功返回写入字节数；失败与旧 `download_attachment_to_path`
-    /// 同一 `FfiError` 形态；取消/认证代次变化返回 [`FfiError::Cancelled`]。
-    ///
-    /// **不持 `Mutex<Core>`**，但会阻塞调用线程；Kotlin 必须放独立 IO 线程
-    /// （`Dispatchers.IO`），**不得持 `ffiGate`**。可在 `cancel()` 之前或之后调用：
-    /// 等待中 `cancel()` 也会让本次等待返回 `Cancelled`；同一结果可重复读取（幂等）。
+    /// 阻塞等待本订阅结果：本订阅 destination 的写入字节数；失败/取消/代次失效按既有 FfiError 形态。
+    /// 不持 Mutex<Core>；调用方必须放独立 IO 线程且不持 ffiGate；可重复读取（幂等）。
     pub fn wait_result(&self) -> Result<u64, FfiError> {
-        self.state.wait_result()
+        self.subscription.state.wait_result()
     }
+
+    /// 所属 transfer id（同 key 多订阅共享；0 = auto deferred 尚未被准入）。
+    pub fn transfer_id(&self) -> u64 {
+        self.subscription
+            .binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .transfer_id
+            .unwrap_or(0)
+    }
+
+    /// 本订阅 id（0 = auto deferred 尚未被准入）。
+    pub fn subscription_id(&self) -> u64 {
+        self.subscription
+            .binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subscription_id
+            .unwrap_or(0)
+    }
+
+    /// v0.1/B2：成功订阅的宿主在完成 decode/preview/fanout 后调用，释放本订阅对 permit 的持有。
+    /// 幂等（多次调用 no-op）；失败/取消/queued 的订阅无需也不影响。未调用时 handle drop 兜底 ack。
+    /// 只有同一 transfer 的所有成功订阅都 ack（或 drop）后才 on_finished、派发下一个等待项。
+    pub fn ack_processed(&self) {
+        if !self.subscription.ack_once() {
+            return;
+        }
+        self.manager.subscription_acknowledged(&self.subscription);
+    }
+}
+
+impl Drop for FfiAttachmentDownload {
+    /// 未显式 ack_processed 就 drop：兜底 ack（旧调用/旧测试不会悬挂；但要覆盖 decode 的完整 permit
+    /// 边界必须请宿主在 decode/preview/fanout 完成后显式 ack_processed）。
+    fn drop(&mut self) {
+        if self.subscription.ack_once() {
+            self.manager.subscription_acknowledged(&self.subscription);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DownloadSubscriptionBinding {
+    subscription_id: Option<u64>,
+    transfer_id: Option<u64>,
+    deferred_id: Option<u64>,
+}
+
+struct DownloadSubscription {
+    state: Arc<AttachmentDownloadState>,
+    acked: AtomicBool,
+    key: DownloadKey,
+    file_id: String,
+    dest_path: String,
+    class: DownloadClass,
+    binding: Mutex<DownloadSubscriptionBinding>,
+    /// 创建时捕获的 ApiClient 句柄；首个订阅成为 transfer owner 时移入 TransferRuntime。
+    initial_handle: Mutex<Option<AttachmentDownloadHandle>>,
+}
+
+impl DownloadSubscription {
+    fn new(
+        state: Arc<AttachmentDownloadState>,
+        key: DownloadKey,
+        file_id: String,
+        dest_path: String,
+        class: DownloadClass,
+        handle: AttachmentDownloadHandle,
+    ) -> Self {
+        Self {
+            state,
+            acked: AtomicBool::new(false),
+            key,
+            file_id,
+            dest_path,
+            class,
+            binding: Mutex::new(DownloadSubscriptionBinding::default()),
+            initial_handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn binding_copy(&self) -> DownloadSubscriptionBinding {
+        *self
+            .binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 只在首次 ack 返回 true（幂等；drop 与显式 ack 共用）。
+    fn ack_once(&self) -> bool {
+        !self.acked.swap(true, Ordering::SeqCst)
+    }
+
+    fn is_acked(&self) -> bool {
+        self.acked.load(Ordering::SeqCst)
+    }
+
+    fn set_binding(&self, subscription_id: u64, transfer_id: u64) {
+        let mut binding = self
+            .binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        binding.subscription_id = Some(subscription_id);
+        binding.transfer_id = Some(transfer_id);
+        binding.deferred_id = None;
+    }
+}
+
+/// FFI-05 测试 hook：commit precheck 后、prepare/rename 前的同步回调。
+#[cfg(test)]
+type TestDownloadCommitHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// task-73 测试 hook：cancel 读 binding 前触发（用于构造 drain 准入与 cancel 的竞态窗口）。
+#[cfg(test)]
+type TestDownloadCancelHook = Arc<dyn Fn() + Send + Sync>;
+
+/// DownloadManager 的状态锁（只在短临界区持有；不持 Core Mutex 做网络/磁盘）。
+struct DownloadManager {
+    core: Arc<Mutex<Core>>,
+    runtime: tokio::runtime::Handle,
+    state: Mutex<DownloadState>,
+    /// FFI-05：单一 commit 串行门（tokio FIFO Mutex）+ spawn_blocking 做真正的文件系统 IO。
+    commit_gate: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    test_commit_hook: Mutex<Option<TestDownloadCommitHook>>,
+    #[cfg(test)]
+    test_cancel_before_lock_hook: Mutex<Option<TestDownloadCancelHook>>,
+    /// task-73 测试：当前阻塞在 per-transfer ack Notify 上的 finish_success 数量（只读观测）。
+    #[cfg(test)]
+    ack_waiters: std::sync::atomic::AtomicUsize,
+}
+
+struct DownloadState {
+    epoch: u64,
+    scheduler: DownloadScheduler,
+    transfers: HashMap<u64, DownloadTransferRuntime>,
+    subscriptions: HashMap<u64, Arc<DownloadSubscription>>,
+    deferred_auto: AutoDeferredQueue<Arc<DownloadSubscription>>,
+}
+
+struct DownloadTransferRuntime {
+    file_id: String,
+    generation: u64,
+    handle: AttachmentDownloadHandle,
+    cancel: watch::Sender<bool>,
+    task_started: bool,
+    subscribers: HashMap<u64, Arc<DownloadSubscription>>,
+    last_progress: (u64, Option<u64>),
+    /// task-73：每 transfer 独立 ack 通知；多 transfer 并发等 ack 时互不串线。
+    ack_notify: Arc<tokio::sync::Notify>,
+}
+
+impl DownloadManager {
+    fn new(core: Arc<Mutex<Core>>, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            core,
+            runtime,
+            state: Mutex::new(DownloadState {
+                epoch: 0,
+                scheduler: DownloadScheduler::new(),
+                transfers: HashMap::new(),
+                subscriptions: HashMap::new(),
+                deferred_auto: AutoDeferredQueue::new(64),
+            }),
+            commit_gate: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_commit_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_cancel_before_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            ack_waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, DownloadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_core(&self) -> MutexGuard<'_, Core> {
+        lock_core(&self.core)
+    }
+
+    /// 启动一次下载订阅（FFI16）/旧 wrapper 的共同入口。返回的 subscription handle 即 FFI 对象。
+    fn start(
+        self: &Arc<Self>,
+        file_id: String,
+        dest_path: String,
+        class: DownloadClass,
+        origin: SubscribeOrigin,
+    ) -> Result<Arc<FfiAttachmentDownload>, FfiError> {
+        // 前置校验与旧路径一致：非法 fileId / 未运行 / 未配网络 / 未登录 → 相同 FfiError，不联网。
+        let handle = {
+            let mut core = self.lock_core();
+            core.begin_attachment_download(&file_id)
+                .map_err(FfiError::from)?
+        };
+        let key = DownloadKey::ChatAttachment(file_id.clone());
+        let state = Arc::new(AttachmentDownloadState::default());
+
+        let mut download_state = self.lock_state();
+        let epoch = download_state.epoch;
+        match download_state
+            .scheduler
+            .subscribe(key.clone(), class, origin)
+        {
+            Ok(ack) => {
+                let subscription = Arc::new(DownloadSubscription::new(
+                    state, key, file_id, dest_path, class, handle,
+                ));
+                let mut permits = register_subscription(&mut download_state, &subscription, ack);
+                // task-73 ②：Explicit 启动成功时，把同 key 的所有 deferred auto **吸收**进这个新
+                // transfer（scheduler active-join，单飞共享，不再第二次 HTTP）；只从 deferred 队列
+                // 摘除同 key 条目，其它 key 的 deferred 顺序不动。作为对比：旧实现只 drain 队头，
+                // 同 key deferred 不在队头时会残留；等 explicit on_finished 后再重试就会重复下载。
+                if origin == SubscribeOrigin::Explicit {
+                    permits.extend(absorb_deferred_auto_for_key_locked(
+                        &mut download_state,
+                        &subscription.key,
+                    ));
+                }
+                drop(download_state);
+                self.spawn_permits(permits);
+                self.drain_deferred_auto();
+                Ok(Arc::new(FfiAttachmentDownload {
+                    manager: Arc::clone(self),
+                    subscription,
+                }))
+            }
+            Err(DownloadSchedulerError::AutoPrefetchDeferred { .. }) => {
+                let subscription = Arc::new(DownloadSubscription::new(
+                    state,
+                    key.clone(),
+                    file_id,
+                    dest_path,
+                    class,
+                    handle,
+                ));
+                let deferred_id = match download_state.deferred_auto.enqueue(
+                    key,
+                    class,
+                    Arc::clone(&subscription),
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        drop(download_state);
+                        return Err(FfiError::Backpressure {
+                            reason: format!(
+                                "auto download deferred queue full (epoch {epoch}): 请稍后再试"
+                            ),
+                        });
+                    }
+                };
+                subscription
+                    .binding
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .deferred_id = Some(deferred_id);
+                drop(download_state);
+                Ok(Arc::new(FfiAttachmentDownload {
+                    manager: Arc::clone(self),
+                    subscription,
+                }))
+            }
+            Err(error) => {
+                drop(download_state);
+                Err(download_scheduler_error_to_ffi(error))
+            }
+        }
+    }
+
+    /// 取消本订阅：deferred/queued 直接移除（零网络）；in-flight 只有最后订阅者才发 cancel token。
+    ///
+    /// task-73 ③：binding（deferred_id vs subscription_id）必须在 **state 锁内**重读；否则
+    /// binding_copy→state 锁窗口里 drain 可能已把 deferred 准入成 subscription/transfer，
+    /// cancel 仍拿旧 deferred_id → remove None → 误 no-op。锁内读后，dequeue/register 与
+    /// cancel 的 binding 变更同锁串行，二者必得其一：要么移除 deferred，要么取消新 subscription。
+    fn cancel_subscription(self: &Arc<Self>, subscription: &Arc<DownloadSubscription>) {
+        if subscription.state.has_outcome() {
+            return;
+        }
+        // 先 clone 再调用，确保 hook mutex guard 在 hook() 前释放（hook 可重入 cancel）。
+        #[cfg(test)]
+        let cancel_hook = self
+            .test_cancel_before_lock_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(hook) = cancel_hook {
+            hook();
+        }
+        let mut send_cancel: Option<watch::Sender<bool>> = None;
+        let mut drain_deferred = false;
+        {
+            let mut state = self.lock_state();
+            // 取到 state 锁后重查 outcome：hook/等待窗口里 drain 准入并快速成功时，晚到 cancel 不得
+            // 再把已成功/已终结的 subscription 当活订阅取消（first-win 结果已有 outcome）。
+            if subscription.state.has_outcome() {
+                return;
+            }
+            let binding = subscription.binding_copy();
+            if let Some(deferred_id) = binding.deferred_id {
+                if state.deferred_auto.remove(deferred_id).is_none() {
+                    // 同锁内不存在该 deferred → 只能是重复 cancel/已准入；重读 binding 再判定。
+                    // （正常路径在锁内已读到新 binding；这里保留直接 return 以保持重复 cancel no-op。）
+                    return;
+                }
+                if let Ok(mut binding) = subscription.binding.lock() {
+                    binding.deferred_id = None;
+                }
+                subscription.state.finish(Err(FfiError::Cancelled));
+                drop(state);
+                return;
+            }
+            let Some(subscription_id) = binding.subscription_id else {
+                return;
+            };
+            let Some(transfer_id) = binding.transfer_id else {
+                return;
+            };
+            state.subscriptions.remove(&subscription_id);
+            if let Some(transfer) = state.transfers.get_mut(&transfer_id) {
+                transfer.subscribers.remove(&subscription_id);
+            }
+            let outcome = state.scheduler.cancel_subscription(subscription_id);
+            subscription.state.finish(Err(FfiError::Cancelled));
+            match outcome {
+                CancelOutcome::Detached => {}
+                CancelOutcome::CancelledQueued { transfer_id } => {
+                    state.transfers.remove(&transfer_id);
+                    drain_deferred = true;
+                }
+                CancelOutcome::CancelInFlight { transfer_id } => {
+                    if let Some(transfer) = state.transfers.get(&transfer_id) {
+                        send_cancel = Some(transfer.cancel.clone());
+                    }
+                }
+                CancelOutcome::Noop => {}
+            }
+        }
+        if let Some(sender) = send_cancel {
+            let _ = sender.send(true);
+        }
+        if drain_deferred {
+            self.drain_deferred_auto();
+        }
+    }
+
+    /// B2/task-73：某个成功订阅 ack_processed 或 handle drop；**只**唤醒该订阅所属 transfer 的
+    /// finish_success（per-transfer Notify；多类 transfer 同时等 ack 不串线）。
+    fn subscription_acknowledged(&self, subscription: &Arc<DownloadSubscription>) {
+        let Some(transfer_id) = subscription.binding_copy().transfer_id else {
+            return; // deferred 尚未准入：is_acked 已置 true，准入后由成功收口直接使用。
+        };
+        let notify = {
+            let state = self.lock_state();
+            state
+                .transfers
+                .get(&transfer_id)
+                .map(|transfer| Arc::clone(&transfer.ack_notify))
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// 容量恢复/取消后，从 adapter 的 deferred FIFO 逐个尝试 AutoPrefetch；成功后注册/唤醒。
+    fn drain_deferred_auto(self: &Arc<Self>) {
+        let mut permits: Vec<DownloadPermit> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            loop {
+                let Some(subscription) = state
+                    .deferred_auto
+                    .peek_front()
+                    .map(|entry| Arc::clone(&entry.payload))
+                else {
+                    break;
+                };
+                match state.scheduler.subscribe(
+                    subscription.key.clone(),
+                    subscription.class,
+                    SubscribeOrigin::AutoPrefetch,
+                ) {
+                    Ok(ack) => {
+                        state.deferred_auto.pop_front();
+                        permits.extend(register_subscription(&mut state, &subscription, ack));
+                    }
+                    Err(DownloadSchedulerError::AutoPrefetchDeferred { .. }) => break,
+                    Err(_) => {
+                        state.deferred_auto.pop_front();
+                        if let Ok(mut binding) = subscription.binding.lock() {
+                            binding.deferred_id = None;
+                        }
+                        subscription.state.finish(Err(FfiError::Cancelled));
+                    }
+                }
+            }
+        }
+        self.spawn_permits(permits);
+    }
+
+    /// 对 scheduler 新发的 permits 启动网络任务（每个 transfer 最多一次 task）。
+    fn spawn_permits(self: &Arc<Self>, permits: Vec<DownloadPermit>) {
+        for permit in permits {
+            let job = {
+                let mut state = self.lock_state();
+                let epoch = state.epoch;
+                let Some(transfer) = state.transfers.get_mut(&permit.transfer_id) else {
+                    continue;
+                };
+                if transfer.task_started {
+                    continue;
+                }
+                transfer.task_started = true;
+                (
+                    epoch,
+                    transfer.file_id.clone(),
+                    transfer.handle.clone(),
+                    transfer.cancel.subscribe(),
+                )
+            };
+            let (epoch, file_id, handle, cancel_rx) = job;
+            let manager = Arc::clone(self);
+            let guard = TransferTaskGuard {
+                manager: Arc::clone(self),
+                transfer_id: permit.transfer_id,
+                epoch,
+                armed: true,
+            };
+            let task_manager = Arc::clone(&manager);
+            self.runtime.spawn(async move {
+                let mut guard = guard;
+                let task = std::panic::AssertUnwindSafe(task_manager.run_transfer(
+                    permit.transfer_id,
+                    epoch,
+                    file_id,
+                    handle,
+                    cancel_rx,
+                ));
+                if FutureExt::catch_unwind(task).await.is_err() {
+                    manager.task_aborted(permit.transfer_id, epoch);
+                }
+                guard.armed = false;
+            });
+        }
+    }
+
+    async fn run_transfer(
+        self: Arc<Self>,
+        transfer_id: u64,
+        epoch: u64,
+        file_id: String,
+        handle: AttachmentDownloadHandle,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let progress_manager = Arc::clone(&self);
+        let on_progress = move |received: u64, total: Option<u64>| {
+            progress_manager.report_progress(transfer_id, epoch, received, total);
+        };
+        let cancelled = async {
+            loop {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::pin!(cancelled);
+        let download = handle.download_with_progress(&file_id, &on_progress);
+        tokio::pin!(download);
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancelled => None,
+            result = &mut download => Some(result),
+        };
+        match result {
+            None => self.finish_cancelled(transfer_id, epoch),
+            Some(Ok(bytes)) => self.finish_success(transfer_id, epoch, bytes).await,
+            Some(Err(error)) => self.finish_failure(transfer_id, epoch, error),
+        }
+    }
+
+    fn report_progress(&self, transfer_id: u64, epoch: u64, received: u64, total: Option<u64>) {
+        let subscribers = {
+            let mut state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.get_mut(&transfer_id) else {
+                return;
+            };
+            transfer.last_progress.0 = transfer.last_progress.0.max(received);
+            if total.is_some() {
+                transfer.last_progress.1 = total;
+            }
+            transfer.subscribers.values().cloned().collect::<Vec<_>>()
+        };
+        for subscription in subscribers {
+            subscription.state.report_progress(received, total);
+        }
+    }
+
+    /// 成功：一次网络 bytes → 对每个 distinct destination 走单写者 commit lane；结果逐个回填。
+    /// 新订阅可在 commit 期间 join（loop 重新收集未完成订阅者）；全部结束后才 on_finished。
+    async fn finish_success(self: &Arc<Self>, transfer_id: u64, epoch: u64, bytes: Vec<u8>) {
+        let bytes = Arc::new(bytes);
+        let generation = {
+            let state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.get(&transfer_id) else {
+                return;
+            };
+            transfer.generation
+        };
+        let mut committed: HashMap<String, Result<u64, FfiError>> = HashMap::new();
+
+        loop {
+            // 1) 给已有 commit 结果的订阅者回填最终 outcome。
+            //    F7（review）：后加入订阅者的 assignment 也必须在 state 锁内做 epoch 检查并 finish，
+            //    与 dispose 的 first-win 线性化（不能在锁外 finish(Ok) 被已完成的 dispose 抢先）。
+            {
+                let state = self.lock_state();
+                if state.epoch != epoch {
+                    return;
+                }
+                let Some(transfer) = state.transfers.get(&transfer_id) else {
+                    return;
+                };
+                let assignments: Vec<(Arc<DownloadSubscription>, Result<u64, FfiError>)> = transfer
+                    .subscribers
+                    .values()
+                    .filter(|subscription| !subscription.state.has_outcome())
+                    .filter_map(|subscription| {
+                        committed
+                            .get(&subscription.dest_path)
+                            .map(|result| (Arc::clone(subscription), result.clone()))
+                    })
+                    .collect();
+                for (subscription, result) in assignments {
+                    subscription.state.finish(result);
+                }
+            }
+
+            // 2) 收集尚未 commit 的 destination。
+            let pending_dests: Vec<String> = {
+                let state = self.lock_state();
+                if state.epoch != epoch {
+                    return;
+                }
+                let Some(transfer) = state.transfers.get(&transfer_id) else {
+                    return;
+                };
+                let mut missing = Vec::new();
+                for subscription in transfer.subscribers.values() {
+                    if subscription.state.has_outcome()
+                        || committed.contains_key(&subscription.dest_path)
+                        || missing.contains(&subscription.dest_path)
+                    {
+                        continue;
+                    }
+                    missing.push(subscription.dest_path.clone());
+                }
+                missing
+            };
+            if !pending_dests.is_empty() {
+                for dest in pending_dests {
+                    let result = self.commit_one(&dest, &bytes, generation, epoch).await;
+                    // B7: postcheck（generation+epoch）与设置 outcome 在同一 state 短锁内完成。
+                    // dispose 先获得锁→epoch 已变→删目标（若已写）并返回（dispose 已把状态置 Cancelled）；
+                    // finish_success 先设好 Ok outcome→稍后 dispose 的 finish 是 first-win no-op，成功不被反杀。
+                    let state = self.lock_state();
+                    if state.epoch != epoch {
+                        if result.is_ok() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        return;
+                    }
+                    // 持 state+Core 两个短锁完成 generation 复核 + outcome 设置：认证代次在
+                    // 判定与 finish 之间无法插入（与 test_lock().session().clear() 互斥）。
+                    let core_guard = self.lock_core();
+                    let generation_current =
+                        core_guard.attachment_generation_is_current(generation);
+                    let result = if generation_current {
+                        result
+                    } else {
+                        if result.is_ok() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        Err(FfiError::Cancelled)
+                    };
+                    committed.insert(dest.clone(), result.clone());
+                    let subscriptions: Vec<Arc<DownloadSubscription>> = state
+                        .transfers
+                        .get(&transfer_id)
+                        .map(|transfer| {
+                            transfer
+                                .subscribers
+                                .values()
+                                .filter(|subscription| {
+                                    subscription.dest_path == dest
+                                        && !subscription.state.has_outcome()
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for subscription in subscriptions {
+                        subscription.state.finish(result.clone());
+                    }
+                    drop(core_guard);
+                    drop(state);
+                }
+                continue;
+            }
+
+            // 3) 所有当前订阅者都有 outcome（B2：成功订阅还要等 host ack_processed / handle drop）
+            //    → 同一 state 短临界区判定并 on_finished；dispose 与 finalize 以 state 锁线性化。
+            let mut permits_opt: Option<Vec<DownloadPermit>> = None;
+            let mut wait_notify: Option<Arc<tokio::sync::Notify>> = None;
+            {
+                let mut state = self.lock_state();
+                if state.epoch != epoch {
+                    return;
+                }
+                let Some(transfer) = state.transfers.get(&transfer_id) else {
+                    return;
+                };
+                let all_done = transfer
+                    .subscribers
+                    .values()
+                    .all(|subscription| subscription.state.has_outcome());
+                if all_done {
+                    let all_acked = transfer.subscribers.values().all(|subscription| {
+                        !subscription.state.outcome_is_ok() || subscription.is_acked()
+                    });
+                    if all_acked {
+                        let subscription_ids: Vec<u64> =
+                            transfer.subscribers.keys().copied().collect();
+                        let permits = state.scheduler.on_finished(transfer_id);
+                        state.transfers.remove(&transfer_id);
+                        for subscription_id in subscription_ids {
+                            state.subscriptions.remove(&subscription_id);
+                        }
+                        permits_opt = Some(permits);
+                    } else {
+                        // task-73：只等本 transfer 自己的 Notify；其它 transfer 的 ack 不会消费掉唤醒。
+                        wait_notify = Some(Arc::clone(&transfer.ack_notify));
+                    }
+                }
+            }
+            if let Some(permits) = permits_opt {
+                self.spawn_permits(permits);
+                self.drain_deferred_auto();
+                break;
+            }
+            if let Some(notify) = wait_notify {
+                // notify_one 存 permit（单 waiter 每 transfer）；ack/dispose 在检查与 await 间到达不会丢唤醒。
+                #[cfg(test)]
+                self.ack_waiters.fetch_add(1, Ordering::SeqCst);
+                notify.notified().await;
+                #[cfg(test)]
+                self.ack_waiters.fetch_sub(1, Ordering::SeqCst);
+            }
+            // 有新订阅者在切换窗口加入 → 再循环给它 commit / 回填。
+        }
+    }
+
+    /// 失败：同一网络错误对当前所有订阅者生效；401/非401 统一出口每 transfer 只走一次。
+    #[allow(unused_assignments)]
+    fn finish_failure(self: &Arc<Self>, transfer_id: u64, epoch: u64, error: CoreError) {
+        let generation = {
+            let state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.get(&transfer_id) else {
+                return;
+            };
+            transfer.generation
+        };
+        let mapped = {
+            let handled = self.lock_core().finish_attachment_download_error(
+                generation,
+                "net.attachment",
+                &error,
+            );
+            if handled {
+                FfiError::from(error)
+            } else {
+                FfiError::Cancelled
+            }
+        };
+        let mut subscriptions: Vec<Arc<DownloadSubscription>> = Vec::new();
+        let mut permits = Vec::new();
+        {
+            let mut state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.remove(&transfer_id) else {
+                return;
+            };
+            let subscription_ids: Vec<u64> = transfer.subscribers.keys().copied().collect();
+            subscriptions.extend(transfer.subscribers.values().cloned());
+            for subscription_id in subscription_ids {
+                state.subscriptions.remove(&subscription_id);
+            }
+            permits = state.scheduler.on_finished(transfer_id);
+        }
+        for subscription in subscriptions {
+            subscription.state.finish(Err(mapped.clone()));
+        }
+        self.spawn_permits(permits);
+        self.drain_deferred_auto();
+    }
+
+    /// 取消/运行中被丢弃：finish 所有仍挂 subscriber 的 state 为 Cancelled，释放 slot，清理。
+    #[allow(unused_assignments)]
+    fn finish_cancelled(self: &Arc<Self>, transfer_id: u64, epoch: u64) {
+        let mut subscriptions: Vec<Arc<DownloadSubscription>> = Vec::new();
+        let mut permits = Vec::new();
+        {
+            let mut state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.remove(&transfer_id) else {
+                return;
+            };
+            let subscription_ids: Vec<u64> = transfer.subscribers.keys().copied().collect();
+            subscriptions.extend(transfer.subscribers.values().cloned());
+            for subscription_id in subscription_ids {
+                state.subscriptions.remove(&subscription_id);
+            }
+            permits = state.scheduler.on_finished(transfer_id);
+        }
+        for subscription in subscriptions {
+            subscription.state.finish(Err(FfiError::Cancelled));
+        }
+        self.spawn_permits(permits);
+        self.drain_deferred_auto();
+    }
+
+    /// 任务 future 被 runtime drop / panic：唤醒挂起的 wait_result、把该 transfer 从 scheduler 摘除，
+    /// 并且 **不丢 on_finished 返回的 permits**：继续 spawn 下一批 + drain deferred（task-73 ⑤）。
+    /// 正常 dispose 先 epoch++ 时直接返回（不 spawn 到已关闭 runtime）；正常 finish 路径不受影响。
+    #[allow(unused_assignments)]
+    fn task_aborted(self: &Arc<Self>, transfer_id: u64, epoch: u64) {
+        let mut subscriptions: Vec<Arc<DownloadSubscription>> = Vec::new();
+        let mut permits = Vec::new();
+        {
+            let mut state = self.lock_state();
+            if state.epoch != epoch {
+                return;
+            }
+            let Some(transfer) = state.transfers.remove(&transfer_id) else {
+                return;
+            };
+            let subscription_ids: Vec<u64> = transfer.subscribers.keys().copied().collect();
+            subscriptions.extend(transfer.subscribers.values().cloned());
+            for subscription_id in subscription_ids {
+                state.subscriptions.remove(&subscription_id);
+            }
+            permits = state.scheduler.on_finished(transfer_id);
+        }
+        for subscription in subscriptions {
+            subscription.state.finish(Err(FfiError::Cancelled));
+        }
+        // task-73 ⑤：abort 与 normal finish 同等归还许可/派发等待项，不把 permits 丢掉。
+        self.spawn_permits(permits);
+        self.drain_deferred_auto();
+    }
+
+    /// FFI-05 commit lane：全局单写者；generation 前后短锁复核；commit 全程不持 Core/state 锁。
+    async fn commit_one(
+        &self,
+        dest_path: &str,
+        bytes: &Arc<Vec<u8>>,
+        generation: u64,
+        epoch: u64,
+    ) -> Result<u64, FfiError> {
+        let _gate = self.commit_gate.lock().await;
+        if self.lock_state().epoch != epoch {
+            return Err(FfiError::Cancelled);
+        }
+        if !self
+            .lock_core()
+            .attachment_generation_is_current(generation)
+        {
+            return Err(FfiError::Cancelled);
+        }
+
+        #[cfg(test)]
+        let commit_hook = self
+            .test_commit_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(hook) = commit_hook {
+            hook(dest_path);
+        }
+
+        let dest = dest_path.to_owned();
+        let payload = Arc::clone(bytes);
+        let result = tokio::task::spawn_blocking(move || {
+            let prepared = prepare_attachment_write(&dest, &payload)?;
+            prepared.commit()
+        })
+        .await
+        .unwrap_or_else(|error| Err(storage_error(format!("附件写盘线程失败：{error}"))));
+        // postcheck + 订阅 outcome 的最终判定由 finish_success 在同一 state 短临界区内完成
+        // （B7：与 dispose 的 epoch++/finish(Cancelled) 线性化）。
+        result
+    }
+
+    /// 生命周期 dispose（logout/wipe/换服/shutdown/AuthRequired）：清 scheduler、取消 tokens、所有
+    /// 订阅状态 finish(Cancelled)、清 deferred、**唤醒所有等 ack 的 finish_success**；epoch++ 使迟到
+    /// task 回调失效。task-73：等 ack 的 future 必须被唤醒并看到 epoch 已变而退出，否则 host 仍持
+    /// handle 时会永久泄漏 task。
+    fn dispose(&self) {
+        let (states, senders, ack_notifies) = {
+            let mut state = self.lock_state();
+            state.epoch = state.epoch.wrapping_add(1);
+            state.scheduler.clear();
+            let mut states: Vec<Arc<AttachmentDownloadState>> = Vec::new();
+            for subscription in state.subscriptions.values() {
+                states.push(Arc::clone(&subscription.state));
+            }
+            for entry in state.deferred_auto.iter() {
+                states.push(Arc::clone(&entry.payload.state));
+            }
+            let senders: Vec<watch::Sender<bool>> = state
+                .transfers
+                .values()
+                .map(|transfer| transfer.cancel.clone())
+                .collect();
+            let ack_notifies: Vec<Arc<tokio::sync::Notify>> = state
+                .transfers
+                .values()
+                .map(|transfer| Arc::clone(&transfer.ack_notify))
+                .collect();
+            state.transfers.clear();
+            state.subscriptions.clear();
+            state.deferred_auto.clear();
+            (states, senders, ack_notifies)
+        };
+        for state in states {
+            state.finish(Err(FfiError::Cancelled));
+        }
+        for sender in senders {
+            let _ = sender.send(true);
+        }
+        // Wakes finish_success blocked on per-transfer ack wait; they re-check epoch and exit.
+        for notify in ack_notifies {
+            notify.notify_one();
+        }
+    }
+}
+
+struct TransferTaskGuard {
+    manager: Arc<DownloadManager>,
+    transfer_id: u64,
+    epoch: u64,
+    armed: bool,
+}
+
+impl Drop for TransferTaskGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager.task_aborted(self.transfer_id, self.epoch);
+        }
+    }
+}
+
+/// 注册 scheduler ack 到 manager maps（同时设置 subscription binding）；返回本次产生的全部 permits。
+fn register_subscription(
+    state: &mut DownloadState,
+    subscription: &Arc<DownloadSubscription>,
+    ack: SubscribeAck,
+) -> Vec<DownloadPermit> {
+    let is_new = matches!(
+        ack.outcome,
+        SubscribeOutcome::StartedWaiting | SubscribeOutcome::StartedInFlight
+    );
+    let initial_handle = subscription
+        .initial_handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if is_new {
+        let handle = initial_handle.expect("new download transfer requires initial handle");
+        let (cancel, _) = watch::channel(false);
+        state.transfers.insert(
+            ack.transfer_id,
+            DownloadTransferRuntime {
+                file_id: subscription.file_id.clone(),
+                generation: handle.generation(),
+                handle,
+                cancel,
+                task_started: false,
+                subscribers: HashMap::new(),
+                last_progress: (0, None),
+                ack_notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+    }
+    subscription.set_binding(ack.subscription_id, ack.transfer_id);
+    state
+        .subscriptions
+        .insert(ack.subscription_id, Arc::clone(subscription));
+    if let Some(transfer) = state.transfers.get_mut(&ack.transfer_id) {
+        transfer
+            .subscribers
+            .insert(ack.subscription_id, Arc::clone(subscription));
+        let (received, total) = transfer.last_progress;
+        subscription.state.report_progress(received, total);
+    }
+    ack.permits
+}
+
+/// task-73 ②：Explicit 新 transfer 成功后，把同 key 的全部 deferred auto 订阅挂到该 active transfer。
+/// 返回这些 join 产生的 permits（promotion 命中空位时可能非空，宿主必须一并 spawn）。
+fn absorb_deferred_auto_for_key_locked(
+    state: &mut DownloadState,
+    key: &DownloadKey,
+) -> Vec<DownloadPermit> {
+    let mut deferred_ids = Vec::new();
+    for entry in state.deferred_auto.iter() {
+        if &entry.key == key {
+            deferred_ids.push(entry.id);
+        }
+    }
+    let mut permits = Vec::new();
+    for deferred_id in deferred_ids {
+        let Some(subscription) = state.deferred_auto.remove(deferred_id) else {
+            continue;
+        };
+        match state.scheduler.subscribe(
+            subscription.key.clone(),
+            subscription.class,
+            SubscribeOrigin::AutoPrefetch,
+        ) {
+            Ok(ack) => permits.extend(register_subscription(state, &subscription, ack)),
+            Err(_) => {
+                // 仅异常兜底：显式 transfer 本应保证 active key 存在。若仍失败，不把 waiter 丢在
+                // deferred 队列里悬着；以 Cancelled 收口（不产生额外 HTTP）。
+                if let Ok(mut binding) = subscription.binding.lock() {
+                    binding.deferred_id = None;
+                }
+                subscription.state.finish(Err(FfiError::Cancelled));
+            }
+        }
+    }
+    permits
+}
+
+fn download_scheduler_error_to_ffi(error: DownloadSchedulerError) -> FfiError {
+    match error {
+        DownloadSchedulerError::QueueFull {
+            class,
+            waiting,
+            capacity,
+        } => FfiError::Backpressure {
+            reason: format!("下载队列已满，请稍后再试（{class:?} waiting={waiting}/{capacity}）"),
+        },
+        DownloadSchedulerError::AutoPrefetchDeferred { .. } => FfiError::Backpressure {
+            reason: "auto download deferred".to_owned(),
+        },
+        DownloadSchedulerError::InvalidOrigin { .. } => FfiError::Protocol {
+            code: "invalid_request".to_owned(),
+            status: 400,
+            server_message: "AutoPrefetch 仅允许 Interactive".to_owned(),
+            retryable: false,
+            details: None,
+        },
+    }
+}
+
+impl From<FfiDownloadClass> for DownloadClass {
+    fn from(value: FfiDownloadClass) -> Self {
+        match value {
+            FfiDownloadClass::Interactive => Self::Interactive,
+            FfiDownloadClass::ChatAttach => Self::ChatAttach,
+            FfiDownloadClass::DriveBulk => Self::DriveBulk,
+        }
+    }
+}
+
+impl From<FfiDownloadOrigin> for SubscribeOrigin {
+    fn from(value: FfiDownloadOrigin) -> Self {
+        match value {
+            FfiDownloadOrigin::Explicit => Self::Explicit,
+            FfiDownloadOrigin::AutoPrefetch => Self::AutoPrefetch,
+        }
+    }
+}
+
+/// 每订阅的进度/终态快照。wait_result 用 Condvar（不持 Core/manager state）。
+#[derive(Default)]
+struct AttachmentDownloadState {
+    snapshot: Mutex<AttachmentDownloadSnapshot>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct AttachmentDownloadSnapshot {
+    received: u64,
+    total: Option<u64>,
+    outcome: Option<Result<u64, FfiError>>,
+}
+
+impl AttachmentDownloadState {
+    fn lock_snapshot(&self) -> MutexGuard<'_, AttachmentDownloadSnapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn progress(&self) -> FfiAttachmentProgress {
+        let snapshot = self.lock_snapshot();
+        FfiAttachmentProgress {
+            received: snapshot.received,
+            total: snapshot.total,
+        }
+    }
+
+    fn has_outcome(&self) -> bool {
+        self.lock_snapshot().outcome.is_some()
+    }
+
+    fn outcome_is_ok(&self) -> bool {
+        matches!(self.lock_snapshot().outcome, Some(Ok(_)))
+    }
+
+    /// 进度单调：只接受更大的 received；total 一旦已知不被 None 覆盖。
+    fn report_progress(&self, received: u64, total: Option<u64>) {
+        let mut snapshot = self.lock_snapshot();
+        if snapshot.outcome.is_some() {
+            return;
+        }
+        snapshot.received = snapshot.received.max(received);
+        if total.is_some() {
+            snapshot.total = total;
+        }
+    }
+
+    fn finish(&self, outcome: Result<u64, FfiError>) {
+        let mut snapshot = self.lock_snapshot();
+        if snapshot.outcome.is_some() {
+            return;
+        }
+        if let Ok(written) = &outcome {
+            snapshot.received = *written;
+        }
+        snapshot.outcome = Some(outcome);
+        self.done.notify_all();
+    }
+
+    fn wait_result(&self) -> Result<u64, FfiError> {
+        let mut snapshot = self.lock_snapshot();
+        loop {
+            if let Some(outcome) = &snapshot.outcome {
+                return outcome.clone();
+            }
+            snapshot = self
+                .done
+                .wait(snapshot)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// 兼容旧 FFI-01 drop-guard 测试：spawn 后未被 poll 就被 drop runtime 时，wait_result 必须被唤醒。
+#[cfg(test)]
+struct AttachmentDownloadDropGuard {
+    state: Arc<AttachmentDownloadState>,
+}
+
+#[cfg(test)]
+impl Drop for AttachmentDownloadDropGuard {
+    fn drop(&mut self) {
+        self.state.finish(Err(FfiError::Cancelled));
+    }
+}
+
+#[cfg(test)]
+fn spawn_attachment_download_task<F>(
+    runtime: &tokio::runtime::Runtime,
+    state: Arc<AttachmentDownloadState>,
+    task: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let finish_guard = AttachmentDownloadDropGuard { state };
+    runtime.spawn(async move {
+        let _finish_guard = finish_guard;
+        task.await;
+    });
 }
 
 impl FfiCore {
@@ -1039,9 +2735,22 @@ impl FfiCore {
             }
             drop(entered);
         }
+        let inner = Arc::new(Mutex::new(core));
+        let upload_manager = Arc::new(UploadManager::new(
+            Arc::clone(&inner),
+            runtime.handle().clone(),
+        ));
+        let download_manager = Arc::new(DownloadManager::new(
+            Arc::clone(&inner),
+            runtime.handle().clone(),
+        ));
         Ok(Arc::new(Self {
-            inner: Arc::new(Mutex::new(core)),
+            inner,
             runtime,
+            upload_manager,
+            download_manager,
+            sync_scheduler: SyncSchedulerManager::new(),
+            notification_gate: NotificationGateManager::new(),
         }))
     }
 
@@ -1057,232 +2766,13 @@ fn lock_core(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
     core.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 附件下载失败收口（新旧 FFI 出口共用）：仅认证代次未变才走 `note_net_error` 出口；
-/// 代次已变（登出/换服/重登）丢弃旧结果并返回 [`FfiError::Cancelled`]。
-fn finish_attachment_download_failure(
-    core: &Mutex<Core>,
-    generation: u64,
-    error: CoreError,
-) -> FfiError {
-    let handled = {
-        let mut core = lock_core(core);
-        core.finish_attachment_download_error(generation, "net.attachment", &error)
-    };
-    if handled {
-        FfiError::from(error)
-    } else {
-        FfiError::Cancelled
-    }
-}
-
-/// 已收到完整字节后的统一成功出口：写临时文件（锁外）→ **在会话锁内**再次核对认证代次并 commit。
-///
-/// commit 与会话 `set`/`clear` 共用同一锁，因此“代次校验 + rename”和登出/换服线性化：
-/// 切换先发生则删除临时文件并返回 Cancelled；commit 先完成则文件属于有效代次。
-fn finish_attachment_download_success(
-    core: &Mutex<Core>,
-    generation: u64,
-    dest_path: &str,
-    bytes: &[u8],
-) -> Result<u64, FfiError> {
-    let still_current = {
-        let core = lock_core(core);
-        core.attachment_generation_is_current(generation)
-    };
-    if !still_current {
-        return Err(FfiError::Cancelled);
-    }
-    let prepared = prepare_attachment_write(dest_path, bytes)?;
-    let committed =
-        lock_core(core).with_current_attachment_generation(generation, move || prepared.commit());
-    match committed {
-        Some(outcome) => outcome,
-        None => Err(FfiError::Cancelled),
-    }
-}
-
-/// future 被 runtime 丢弃时保证 [`AttachmentDownloadState`] 有终态并唤醒 `wait_result`。
-/// `finish` 幂等：正常已收尾后再 drop 不会覆盖原结果。
-struct AttachmentDownloadDropGuard {
-    state: Arc<AttachmentDownloadState>,
-}
-
-impl Drop for AttachmentDownloadDropGuard {
-    fn drop(&mut self) {
-        self.state.finish(Err(FfiError::Cancelled));
-    }
-}
-
-/// 在 `FfiCore` 自有 runtime 上启动一次附件下载 task。
-///
-/// Drop 守卫由本 helper 统一安装；调用方只需传入下载任务本体。
-fn spawn_attachment_download_task<F>(
-    runtime: &tokio::runtime::Runtime,
-    state: Arc<AttachmentDownloadState>,
-    task: F,
-) where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    // 守卫必须在 spawn **之前**构造并 move 进 future（捕获字段）：async 块体内的 `let`
-    // 要等首次 poll 才执行；若刚 spawn 的 future 在首 poll 前被 runtime 丢弃，那时 `Drop` 仍要运行，
-    // 才能保证 state 有终态并唤醒阻塞的 wait_result(Condvar)。
-    let finish_guard = AttachmentDownloadDropGuard { state };
-    runtime.spawn(async move {
-        let _finish_guard = finish_guard;
-        task.await;
-    });
-}
-
-/// `FfiAttachmentDownload` 的独立共享状态（**不持** `Mutex<Core>`；锁内不做网络/磁盘 I/O）。
-struct AttachmentDownloadState {
-    snapshot: Mutex<AttachmentDownloadSnapshot>,
-    done: Condvar,
-}
-
-#[derive(Default)]
-struct AttachmentDownloadSnapshot {
-    received: u64,
-    total: Option<u64>,
-    /// 写盘提交前收到取消请求；与 `begin_commit` 同一把状态锁线性化。
-    cancel_requested: bool,
-    outcome: Option<Result<u64, FfiError>>,
-}
-
-impl Default for AttachmentDownloadState {
-    fn default() -> Self {
-        Self {
-            snapshot: Mutex::new(AttachmentDownloadSnapshot::default()),
-            done: Condvar::new(),
-        }
-    }
-}
-
-impl AttachmentDownloadState {
-    fn lock_snapshot(&self) -> MutexGuard<'_, AttachmentDownloadSnapshot> {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn progress(&self) -> FfiAttachmentProgress {
-        let snapshot = self.lock_snapshot();
-        FfiAttachmentProgress {
-            received: snapshot.received,
-            total: snapshot.total,
-        }
-    }
-
-    /// 进度单调：只接受更大的 `received`；`total` 一旦已知不被 `None` 覆盖。
-    fn report_progress(&self, received: u64, total: Option<u64>) {
-        let mut snapshot = self.lock_snapshot();
-        if snapshot.outcome.is_some() {
-            return;
-        }
-        snapshot.received = snapshot.received.max(received);
-        if total.is_some() {
-            snapshot.total = total;
-        }
-    }
-
-    fn request_cancel(&self) {
-        let mut snapshot = self.lock_snapshot();
-        if snapshot.outcome.is_none() {
-            snapshot.cancel_requested = true;
-        }
-    }
-
-    /// 写目标前在状态锁内检查取消（与 `request_cancel` 线性化）；`true` 之后开始提交，
-    /// 晚到的取消不会回滚已提交写盘。
-    fn begin_commit(&self) -> bool {
-        let snapshot = self.lock_snapshot();
-        snapshot.outcome.is_none() && !snapshot.cancel_requested
-    }
-
-    fn finish(&self, outcome: Result<u64, FfiError>) {
-        let mut snapshot = self.lock_snapshot();
-        if snapshot.outcome.is_some() {
-            return;
-        }
-        if let Ok(written) = &outcome {
-            // 成功时最终进度等于写入字节数（即使传输层未回调最后一次进度）。
-            snapshot.received = *written;
-        }
-        snapshot.outcome = Some(outcome);
-        self.done.notify_all();
-    }
-
-    fn wait_result(&self) -> Result<u64, FfiError> {
-        let mut snapshot = self.lock_snapshot();
-        loop {
-            if let Some(outcome) = &snapshot.outcome {
-                return outcome.clone();
-            }
-            snapshot = self
-                .done
-                .wait(snapshot)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-    }
-}
-
-/// 后台下载 task：`select!` 监听取消 → drop 下载 future；成功仅在取消/代次核对后原子写盘；
-/// 失败短锁回 core 走既有错误出口。全程不持 `Mutex<Core>` 做网络/磁盘 I/O。
-#[allow(clippy::too_many_arguments)]
-async fn run_attachment_download_task(
-    core_state: Arc<Mutex<Core>>,
-    handle: AttachmentDownloadHandle,
-    generation: u64,
-    file_id: String,
-    dest_path: String,
-    state: Arc<AttachmentDownloadState>,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let progress_state = Arc::clone(&state);
-    let on_progress = move |received: u64, total: Option<u64>| {
-        progress_state.report_progress(received, total);
-    };
-    let cancelled = async {
-        loop {
-            if *cancel_rx.borrow() {
-                return;
-            }
-            if cancel_rx.changed().await.is_err() {
-                return;
-            }
-        }
-    };
-    tokio::pin!(cancelled);
-    let download = handle.download_with_progress(&file_id, &on_progress);
-    tokio::pin!(download);
-    let result = tokio::select! {
-        biased;
-        _ = &mut cancelled => {
-            state.finish(Err(FfiError::Cancelled));
-            return;
-        }
-        result = &mut download => result,
-    };
-    match result {
-        Ok(bytes) => {
-            if !state.begin_commit() {
-                state.finish(Err(FfiError::Cancelled));
-                return;
-            }
-            let outcome =
-                finish_attachment_download_success(&core_state, generation, &dest_path, &bytes);
-            state.finish(outcome);
-        }
-        Err(error) => {
-            let mapped = finish_attachment_download_failure(&core_state, generation, error);
-            state.finish(Err(mapped));
-        }
-    }
-}
-
 impl Drop for FfiCore {
     /// 释放前尽力停内核（停 SSE + 发 Shutdown）；`shutdown()` 已调用时 `is_running=false` 跳过。
     /// `runtime` 字段在内核之后 drop（字段按声明顺序），SSE 任务随 runtime 关闭而终止。
     fn drop(&mut self) {
+        // 先取消下载订阅/唤醒 waitResult（旧 P0 Drop 守卫之外的新 manager 路径）。
+        self.download_manager.dispose();
+        self.sync_scheduler.reset();
         let mut core = self.lock();
         if core.is_running() {
             let _ = core.stop();
@@ -1295,6 +2785,32 @@ impl Drop for FfiCore {
 impl FfiCore {
     pub(super) fn test_lock(&self) -> MutexGuard<'_, Core> {
         self.lock()
+    }
+
+    /// FFI-05 测试：在 commit lane 的 precheck 之后、prepare/rename 之前注入阻塞/计数 hook。
+    pub(super) fn set_download_commit_hook_for_test(&self, hook: Option<TestDownloadCommitHook>) {
+        *self
+            .download_manager
+            .test_commit_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// task-73 测试：cancel 在取 state 锁前触发（用于让 drain 先准入 deferred 的竞态窗口）。
+    pub(super) fn set_download_cancel_before_lock_hook_for_test(
+        &self,
+        hook: Option<TestDownloadCancelHook>,
+    ) {
+        *self
+            .download_manager
+            .test_cancel_before_lock_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// task-73 测试：当前阻塞在 per-transfer ack Notify 上的 finish_success 任务数。
+    pub(super) fn download_ack_waiters_for_test(&self) -> usize {
+        self.download_manager.ack_waiters.load(Ordering::SeqCst)
     }
 }
 
@@ -1406,6 +2922,17 @@ fn prepare_attachment_write(
     })
 }
 
+/// 单条会话 → FFI 摘要（补齐本地 `read_seq`；仅 group 填 settings）。
+fn conversation_summary(
+    core: &Core,
+    conversation: crate::db::Conversation,
+) -> Result<FfiConversationSummary, FfiError> {
+    let read_seq = core
+        .conversation_read_seq(&conversation.conversation_id)
+        .map_err(FfiError::from)?;
+    Ok(conversation_to_ffi(&conversation, read_seq))
+}
+
 /// 批量映射会话摘要（逐条补齐 `read_seq`；`read_seq` 来自本地游标，缺失为 0）。
 fn collect_conversations(
     core: &Core,
@@ -1419,6 +2946,15 @@ fn collect_conversations(
         out.push(conversation_to_ffi(&conversation, read_seq));
     }
     Ok(out)
+}
+
+/// 附件 usage → FFI 快照（字段一一对应；cleanup/usage/upload 同一口径）。
+fn attachment_usage_to_ffi(usage: &crate::net::AttachmentUsage) -> FfiAttachmentUsage {
+    FfiAttachmentUsage {
+        used_bytes: usage.used_bytes,
+        quota_bytes: usage.quota_bytes,
+        file_count: usage.file_count,
+    }
 }
 
 /// `usize → u32` 饱和转换（不在 FFI 边界裸截断计数）。

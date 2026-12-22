@@ -200,9 +200,18 @@ fn restart_head_gap_reconciles_then_backfill_closes_it() {
                 .last_seq,
             5
         );
-        assert!(
-            core.db.cursor("c1").expect("读游标").is_none(),
-            "缺 seq1 → 连续水位停 0，不产生游标行（after 按 0）"
+        let saved_cursor = core
+            .db
+            .cursor("c1")
+            .expect("读游标")
+            .expect("task-4 起 synced_seq 持久化会建行");
+        assert_eq!(
+            saved_cursor.recv_seq, 0,
+            "缺 seq1 → 连续水位停 0（after 按 0）"
+        );
+        assert_eq!(
+            saved_cursor.synced_seq, 5,
+            "synced_seq 取已见最大 seq，重启 since 可恢复"
         );
         assert_eq!(core.db.message_count("c1").expect("计数"), 4);
     } // 模拟进程被杀：直接 drop（不 stop）。

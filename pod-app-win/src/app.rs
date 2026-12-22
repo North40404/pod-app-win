@@ -58,8 +58,9 @@
 //! - 关窗按钮默认隐藏到托盘（保留 SSE 收消息），托盘不可用时降级「关窗即退出」（§2.4/§2.8）；
 //! - 窗口位置/尺寸/最大化每帧跟踪，退出/关窗/隐藏时写 `%APPDATA%\Pod\rust\window.json`，
 //!   首帧做多显示器边界保护（恢复的位置对应已断开显示器时移回主显示器，§2.3）；
-//! - 新消息在窗口不可见（最小化/隐藏到托盘）或不是当前会话时弹原生通知，同会话 ≥1s 合并、
-//!   全局每秒 ≤3 条（§6.2），失败只记 `[platform]` 日志不崩 UI。
+//! - 新消息/设备请求通知：host 只传 flags/可见性/当前会话与 raw_title/muted/is_group；资格、去重、
+//!   1s·3每秒节流、120 scalar 文案全部由 core `NotificationGate` 产出（H2）。A2：activeId 仅在
+//!   Shell+会话 Tab 传当前会话，Settings/其他 Tab 不抑制；失败只记 `[platform]` 日志不崩 UI。
 //!
 //! # 线程与退出
 //!
@@ -71,7 +72,7 @@
 //!
 //! `app` 目录按职责拆分（纯结构拆分，行为/文案不变；本文件只保留应用状态与装配）：
 //!
-//! - `state.rs`：启动选项、登录/找回表单、找回码/清空数据弹窗状态、浮层栈、通知节流等
+//! - `state.rs`：启动选项、登录/找回表单、找回码/清空数据弹窗状态、浮层栈、通知 host 投影等
 //!   纯状态类型与纯函数件（不依赖 eframe 帧）；
 //! - `actions.rs`：命令入队与业务动作（登录/注销、会话/消息、动态、导航、按键动作分发）；
 //! - `settings_actions.rs`：设置页动作（字号/主题/通知/自动登录/关窗行为、目录/缓存/复制）；
@@ -84,9 +85,13 @@
 //! - `tests/`：原内联单测按主题拆分（数量与语义不变）。
 
 mod actions;
+mod attachment_actions;
+mod attachment_cleanup;
 mod dialogs;
+mod group_actions;
 mod platform_events;
 mod pod_system_actions;
+mod profile_actions;
 mod settings_actions;
 mod shell;
 mod state;
@@ -106,7 +111,10 @@ use eframe::egui::{self, Margin, RichText};
 
 use pod_core::db::{MessageRow, MessageState};
 use pod_core::moments::{MAX_MOMENT_TEXT_CHARS, Moment};
-use pod_core::runtime::{AgentSummary, Event};
+use pod_core::runtime::{
+    AgentSummary, Event, NotificationAction, NotificationContent, NotificationConversation,
+    NotificationGate, NotificationHost, NotificationInput, NotificationMessage,
+};
 
 use crate::attachments;
 use crate::demo::{self, Conversation, ConversationId, ConversationKind, DeliveryState};
@@ -121,7 +129,8 @@ use crate::route::{NavSection, Screen};
 use crate::session::{self, SessionRecord};
 use crate::theme::{self, ThemeTokens};
 use crate::ui::{
-    chat, contacts, conversations, dialog, list, login, moments, nav, placeholders, settings,
+    chat, contacts, conversations, dialog, group, list, login, moments, nav, placeholders, profile,
+    settings,
 };
 use crate::ui_prefs::{self, CloseBehavior, SettingsOutcome, UiSettings};
 use crate::view;
@@ -135,14 +144,15 @@ use crate::{error, info, warn};
 use crate::platform::Tray;
 
 pub use self::state::{
-    AppOptions, ClearChatConfirm, ClearLocalDataDialog, DEFAULT_SERVER_URL, DEVICE_NAME_MAX_CHARS,
+    AppOptions, AttachmentCleanupDialog, AttachmentCleanupPhase, AttachmentCleanupScope,
+    ClearChatConfirm, ClearLocalDataDialog, DEFAULT_SERVER_URL, DEVICE_NAME_MAX_CHARS,
     DeviceRenameDialog, EnrollmentWait, HTTP_TIMEOUT_SECONDS, LOCAL_ACCOUNT_ID, LOCAL_DEVICE_ID,
-    LoginMode, PRODUCT_VERSION, RecoveryCodeModal, RecoveryCodeSource, device_name_display,
-    format_recovery_code,
+    LoginMode, PRODUCT_VERSION, RecoveryCodeModal, RecoveryCodeSource,
+    attachment_cleanup_usage_line, device_name_display, format_recovery_code,
 };
 use self::state::{
     AutoLoginStatus, CoreMeta, LoginForm, MomentEdit, NOTIFY_TEST_SECONDS, RecoverForm,
-    TRAY_DIAG_SECONDS, ToastGate, smoke_exit_after_env,
+    TRAY_DIAG_SECONDS, smoke_exit_after_env,
 };
 pub use self::support::wall_now_ms;
 
@@ -152,6 +162,8 @@ pub struct PodApp {
     pub nav: NavSection,
     pub selected: Option<ConversationId>,
     pub conversations: Vec<Conversation>,
+    /// 联系人页群聊栏：所有活跃 group（含本机隐藏），独立于可见会话列表。
+    pub contact_groups: Vec<worker::ContactGroupSnapshot>,
     pub draft: String,
     /// 状态条上的一次性提示：(文案, 过期时间)
     pub notice: Option<(String, f64)>,
@@ -183,6 +195,17 @@ pub struct PodApp {
     pub chat_list: list::ChatListState,
     /// 聊天历史前插分页协调（真实模式：`beforeSeq` 去重 + 页合并；演示模式不参与）。
     pub history: HistoryPager,
+    /// H5 引用：当前会话选中的引用目标（输入区预览/发送用；切换/清空/登出清）。
+    pub quote_target: Option<crate::quote::QuoteTarget>,
+    /// H5 引用：窗口外 jump 的临时只读视图（`None`=主窗口）。
+    pub quote_jump: Option<crate::quote::QuoteJump>,
+    /// H5 引用：host-only 原文缓存（jump 返回的 target；不落库/不进协议）。
+    pub quote_cache: std::collections::HashMap<crate::quote::QuoteCacheKey, crate::demo::Message>,
+    /// H5：本地 jump/普通 jump 目标高亮（目标 seq + 过期时间；短时约 2s）。
+    pub highlight_message_seq: Option<i64>,
+    pub highlight_until: f64,
+    /// H5：pin/mute 命令在途（当前会话菜单禁用；Conversations/Notice 收敛）。
+    pub preference_in_flight: bool,
     /// 全屏图片查看器状态（`desktop/03` §6.2：缩放/Esc/×；`None` = 关闭）。
     pub viewer: Option<attachments::ViewerState>,
     /// 文本附件预览阅读器（`None` = 关闭；`.txt/.md/.markdown`）。
@@ -266,6 +289,14 @@ pub struct PodApp {
     pub send_count: u32,
     /// 在途发送条数（发送按钮 loading；`SendSettled` 递减）。
     pub send_in_flight: u32,
+    /// 聊天附件待发区快照（worker `AttachmentUploads` 整体替换；按会话过滤）。
+    pub attachment_uploads: crate::attachment_send::AttachmentUploadState,
+    /// 设置→文件与缓存→服务器附件：清理弹窗状态（仅内存；preview 不缓存持久化）。
+    pub attachment_cleanup: Option<AttachmentCleanupDialog>,
+    /// 异步多选文件选择器（`None` = 无等待中的对话框）。
+    pub(super) attachment_picker: Option<attachment_actions::AttachmentPicker>,
+    /// 剪贴板附件探测（Ctrl+V 触发；普通文本返回 None，不影响文本粘贴）。
+    pub(super) attachment_clipboard_probe: Option<attachment_actions::AttachmentClipboardProbe>,
     /// 在途重试条数（重试按钮 loading；`RetrySettled` 递减）。
     pub retry_in_flight: u32,
     /// 当前帧时间（`ui.input.time` 秒；事件处理在无参上下文里也用它设置提示）。
@@ -327,6 +358,20 @@ pub struct PodApp {
     pub agent_create: Option<contacts::AgentCreateDialog>,
     /// 「编辑 Agent」弹窗状态（`None` = 关闭；1.0.0-rc3 行尾 ⚙ 改名/可见性入口）。
     pub agent_edit: Option<contacts::AgentEditDialog>,
+    /// 用户资料页（设置页「用户资料」与联系人页「昵称（我）」共用；`None` = 未打开）。
+    pub profile_page: Option<profile::ProfilePage>,
+    /// 资料更新命令的 request_id（防过期回包覆盖新输入）。
+    pub profile_update_request: Option<u64>,
+    /// 头像裁剪弹窗（本人资料 / 自有 agent 编辑共用；不进纯 reducer 状态）。
+    pub avatar_crop: Option<profile::AvatarCropDialog>,
+    /// 「发起群聊」弹窗状态（会话列表入口；`None` = 关闭）。
+    pub group_create: Option<group::GroupCreateDialog>,
+    /// 群聊信息页状态（独立全屏子页；`None` = 未打开）。
+    pub group_info_page: Option<group::GroupInfoPage>,
+    /// 群聊解散的普通二次确认。
+    pub group_dissolve_confirm: Option<group::GroupDissolveConfirm>,
+    /// 群成员移除的普通 DangerConfirm（U-04；确认前不入队）。
+    pub group_remove_confirm: Option<group::GroupRemoveMemberConfirm>,
     /// 待确认「清空本地缓存」（危险操作二次确认）。
     pub cache_clear_pending: bool,
     /// 待确认「清空聊天记录 / 清空所有聊天记录」（普通二次确认）。
@@ -367,8 +412,8 @@ pub struct PodApp {
     pending_route: Option<String>,
     /// 已为 pending route 触发过一次结构同步（避免重复刷新）。
     pending_route_sync: bool,
-    /// 通知节流（同会话 ≥1s、全局 ≤3/s；§6.2）。
-    toast_gate: ToastGate,
+    /// H2 通知资格/去重/文案共享状态机（core NotificationGate；替代旧 ToastGate）。
+    notification_gate: NotificationGate,
     /// 是否已进入 Online（首次同步完成）后才允许通知（避免登录首同步的历史消息刷屏）。
     notifications_ready: bool,
     /// 通知失败降级：下一帧请求任务栏闪烁（`RequestUserAttention`，Windows=FlashWindowEx）。
@@ -535,6 +580,7 @@ impl PodApp {
                 None
             },
             conversations,
+            contact_groups: Vec::new(),
             draft: String::new(),
             notice: None,
             theme,
@@ -564,6 +610,12 @@ impl PodApp {
             moment_edit: None,
             chat_list: list::ChatListState::new(options.perf_demo),
             history: HistoryPager::new(),
+            quote_target: None,
+            quote_jump: None,
+            quote_cache: std::collections::HashMap::new(),
+            highlight_message_seq: None,
+            highlight_until: 0.0,
+            preference_in_flight: false,
             perf_demo: options.perf_demo,
             viewer: None,
             reader: None,
@@ -600,6 +652,10 @@ impl PodApp {
             send_seq: 0,
             send_count: 0,
             send_in_flight: 0,
+            attachment_uploads: Default::default(),
+            attachment_cleanup: None,
+            attachment_picker: None,
+            attachment_clipboard_probe: None,
             retry_in_flight: 0,
             frame_time: 0.0,
             ui_settings,
@@ -626,6 +682,13 @@ impl PodApp {
             agents_requested_at: 0.0,
             agent_create: None,
             agent_edit: None,
+            profile_page: None,
+            profile_update_request: None,
+            avatar_crop: None,
+            group_create: None,
+            group_info_page: None,
+            group_dissolve_confirm: None,
+            group_remove_confirm: None,
             cache_clear_pending: false,
             clear_chat_confirm: None,
             primary: Some(primary),
@@ -646,7 +709,7 @@ impl PodApp {
             quitting: false,
             pending_route,
             pending_route_sync: false,
-            toast_gate: ToastGate::default(),
+            notification_gate: NotificationGate::default(),
             notifications_ready: false,
             attention_request: false,
             last_tooltip_unread: 0,
@@ -824,10 +887,18 @@ impl eframe::App for PodApp {
         // - 清空本机数据确认：6 位随机数字二次确认（不可恢复）。
         crate::ui::recovery::recovery_code_modal(ui.ctx(), self);
         crate::ui::settings::clear_local_data_modal(ui.ctx(), self);
+        // 「清理服务器附件」弹窗（preview loading → 选择范围 → 普通二次确认 → submitting/重试）。
+        crate::ui::settings::attachment_cleanup_modal(ui.ctx(), self);
         // 「清空聊天记录 / 清空所有聊天记录」普通二次确认（仅本机消息/预览/未读）。
         crate::ui::chat::clear_chat_modal(ui.ctx(), self);
+        // 群聊一期：发起群聊弹窗 + 解散群聊普通二次确认。
+        crate::ui::group::group_create_modal(ui.ctx(), self);
+        crate::ui::group::group_dissolve_modal(ui.ctx(), self);
+        crate::ui::group::group_remove_member_modal(ui.ctx(), self);
         // 当前设备重命名弹窗（仅设置页入口，但全局绘制：切换页面/平台事件后仍可见，不被遮挡）。
         crate::ui::settings::rename_device_modal(ui.ctx(), self);
+        // 头像裁剪弹窗（本人资料页 / 自有 agent 编辑共用；放在其它页面浮层之上、全局设备请求之下）。
+        crate::ui::profile::avatar_crop_modal(ui.ctx(), self);
         // M4：新设备请求全局弹窗（不依赖当前页面；最后绘制 → 盖在页面/其它浮层之上）。
         crate::ui::pod_system::device_request_modal(ui.ctx(), self);
 
@@ -846,6 +917,8 @@ impl eframe::App for PodApp {
             "app",
             "on_exit 开始：停 worker → 存窗口状态 → 释放实例锁 → 移除托盘"
         );
+        // H2：进程退出也是会话生命周期 Reset 边界（内存态自然丢弃；显式清一次便于诊断/测试）。
+        self.notification_gate.reset();
         if let Some(mut worker) = self.worker.take() {
             let joined = worker.shutdown();
             info!("app", "on_exit：后台 worker 已停止（join 成功={joined}）");

@@ -244,6 +244,9 @@ pub fn login_page(ui: &mut egui::Ui, app: &mut PodApp) {
         });
 }
 
+/// 已保存账号提示：session 只保存账号，不等于启动自动登录/免密；手动登录仍必须填写密码。
+const SAVED_ACCOUNT_LOGIN_HINT: &str = "已保存账号：填写密码后点击「连接并登录」";
+
 /// 三模式切换（登录 / 注册 / 找回账号；账号 v2 无 username 入口）。
 fn mode_tabs(ui: &mut egui::Ui, theme: &ThemeTokens, app: &mut PodApp) {
     ui.horizontal(|ui| {
@@ -276,7 +279,7 @@ fn login_fields(ui: &mut egui::Ui, theme: &ThemeTokens, app: &mut PodApp) {
     readonly_device_name_field(ui, theme, &device_name);
     if app.ui_settings.session.is_some() {
         ui.label(
-            RichText::new("已保存账号：直接点击「连接并登录」即可。")
+            RichText::new(SAVED_ACCOUNT_LOGIN_HINT)
                 .size(theme.font_small())
                 .color(colors.muted),
         );
@@ -515,6 +518,19 @@ mod tests {
             assert!(!joined.contains("默认"), "认证页不加默认名提示：{joined}");
             assert!(!joined.contains("服务端"), "认证页不加设备名说明：{joined}");
         }
+    }
+
+    /// U-13：已保存账号提示必须与手动登录校验（空密码报错）一致，不得声称直接点击即可。
+    #[test]
+    fn saved_account_hint_does_not_promise_passwordless_login() {
+        assert!(SAVED_ACCOUNT_LOGIN_HINT.contains("填写密码"));
+        assert!(SAVED_ACCOUNT_LOGIN_HINT.contains("连接并登录"));
+        assert!(!SAVED_ACCOUNT_LOGIN_HINT.contains("直接点击"));
+        assert!(!SAVED_ACCOUNT_LOGIN_HINT.contains("即可"));
+        assert!(
+            include_str!("login.rs").contains("SAVED_ACCOUNT_LOGIN_HINT"),
+            "登录字段必须引用这条提示常量"
+        );
     }
 
     /// 旧可编辑设备名表单已消失：三个认证页都只调用只读渲染，且不读写 `login.device_name`。

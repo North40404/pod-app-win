@@ -13,7 +13,7 @@ use super::DbError;
 use super::now_ms;
 
 /// 本客户端支持的最大 schema 版本。
-pub(crate) const LATEST_SCHEMA_VERSION: u32 = 2;
+pub(crate) const LATEST_SCHEMA_VERSION: u32 = 5;
 
 /// 一个内嵌迁移版本。
 pub(crate) struct Migration {
@@ -33,6 +33,21 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // 本地动态（1.0.0「本地动态」；protocol/07 §5 的客户端预留表落地）。
         version: 2,
         sql: include_str!("migrations/0002_moments.sql"),
+    },
+    Migration {
+        // 同步窗口 / warm-start 持久状态（task-4）：cursors.synced_seq + window_state。
+        version: 3,
+        sql: include_str!("migrations/0003_sync_window.sql"),
+    },
+    Migration {
+        // H4 pinned 排序（2026-12-22）：无新列/无回填，仅按 canonical key 重建 idx_conv_order。
+        version: 4,
+        sql: include_str!("migrations/0004_conversation_pinned_order.sql"),
+    },
+    Migration {
+        // v5 会话增强：reply_to_seq 双列 + idx_msg_message_id_conv 回填（best-effort）。
+        version: 5,
+        sql: include_str!("migrations/0005_message_reply_seq.sql"),
     },
 ];
 

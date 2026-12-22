@@ -10,6 +10,7 @@
 //!   `emit_decoded_attachment` / `save_attachment_bytes`（事件与旧路径一致）。
 
 use super::*;
+use pod_core::runtime::SubscribeOrigin;
 
 impl Worker {
     // ------------------------------------------------------------------
@@ -97,10 +98,21 @@ impl Worker {
         }
     }
 
+    /// 旧测试/旧调用兼容入口：等同于 Explicit Decode。UI 用 with_origin 区分 auto/explicit。
+    #[cfg(test)]
+    pub(super) fn handle_download_attachment(&mut self, file_id: &str) {
+        self.handle_download_attachment_with_origin(file_id, SubscribeOrigin::Explicit);
+    }
+
     /// 下载 + 解码一张图片附件 → [`WorkerEvent::AttachmentReady`]（失败 → `AttachmentFailed`）。
     ///
-    /// 缓存命中同步返回（不联网）；未命中投递后台下载线程后立即返回（不阻塞事件泵）。
-    pub(super) fn handle_download_attachment(&mut self, file_id: &str) {
+    /// origin：可见图片 ensure_loaded→AutoPrefetch；点击/重试→Explicit。缓存命中同步返回
+    /// （不联网，不进入调度器）；未命中订阅 core DownloadScheduler（Interactive）后立即返回。
+    pub(super) fn handle_download_attachment_with_origin(
+        &mut self,
+        file_id: &str,
+        origin: SubscribeOrigin,
+    ) {
         if !pod_core::files::is_valid_file_id(file_id) {
             self.emit(WorkerEvent::AttachmentFailed {
                 file_id: file_id.to_owned(),
@@ -112,7 +124,7 @@ impl Worker {
             self.emit_decoded_attachment(file_id, &bytes);
             return;
         }
-        self.start_attachment_download(file_id, DownloadPurpose::Decode);
+        self.start_attachment_download(file_id, DownloadPurpose::Decode, origin);
     }
 
     /// 保存附件到 `Downloads\Pod`（未缓存则先后台下载；同名不覆盖，自动追加 ` (n)`）。
@@ -132,6 +144,7 @@ impl Worker {
             DownloadPurpose::Save {
                 name: name.to_owned(),
             },
+            SubscribeOrigin::Explicit,
         );
     }
 
@@ -164,6 +177,7 @@ impl Worker {
             DownloadPurpose::Download {
                 name: name.to_owned(),
             },
+            SubscribeOrigin::Explicit,
         );
     }
 
@@ -206,6 +220,7 @@ impl Worker {
                 name: name.to_owned(),
                 mime: mime.to_owned(),
             },
+            SubscribeOrigin::Explicit,
         );
     }
 

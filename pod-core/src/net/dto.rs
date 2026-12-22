@@ -17,7 +17,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::types::{
-    ConversationMember, ConversationType, Message, MessagePage, Role, SendMessageResponse,
+    Conversation, ConversationMember, ConversationType, Message, MessagePage, Role,
+    SendMessageResponse,
 };
 
 /// 默认登录角色（`app`；响应缺 `role` 时按 app 处理，草案 §2.4）。
@@ -68,6 +69,30 @@ pub struct AccountProfile {
     /// 创建时间（毫秒；0 = 服务端未返回）。
     #[serde(default)]
     pub created_at: i64,
+}
+
+/// `PATCH /auth/me` 请求体（更新本人昵称/头像；`None` = 该字段不改，至少一项）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProfileRequest {
+    /// 新昵称（服务端 trim / 空值回退 `Pod 用户`；`None` = 不改）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    /// 新头像（空串 = 清空；`None` = 不改）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+/// `PATCH /auth/me` 成功响应：`{ ok: true, account: AccountProfile }`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProfileResponse {
+    /// 成功信封固定 `true`。
+    #[serde(default)]
+    pub ok: bool,
+    /// 更新后的本人账号资料（服务端权威）。
+    #[serde(default)]
+    pub account: AccountProfile,
 }
 
 /// 设备注册快照（`/auth/register`、`/auth/recover`、`/auth/device-requests` 请求体的 `device`）。
@@ -724,6 +749,73 @@ pub struct UploadAttachmentResponse {
     pub usage: AttachmentUsage,
 }
 
+/// `GET /attachments/usage` 成功响应（`{ok:true, usage}`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUsageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub usage: AttachmentUsage,
+}
+
+/// 附件清理分桶范围 token（契约 attachment-cleanup-contract-v0 §2/§3）。**严格**三选一。
+pub const ATTACHMENT_CLEANUP_SCOPES: [&str; 3] = ["older_than_7d", "within_7d", "all"];
+
+/// 清理预览分桶（wire camelCase；counts/bytes 为 server 权威）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCleanupBucket {
+    /// older_than_7d / within_7d / all。
+    pub scope: String,
+    /// 该 bucket 的可清理文件数。
+    #[serde(default)]
+    pub file_count: u64,
+    /// 该 bucket 的可清理字节数。
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// 契约中的 AttachmentUsageSnapshot 即现有 AttachmentUsage（同字段/同口径）。
+pub type AttachmentUsageSnapshot = AttachmentUsage;
+
+/// GET /attachments/cleanup-preview 响应（无缓存，每次弹窗取 server 权威）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCleanupPreview {
+    /// serverNowMs - 7d；只透传，core/UI 不做日期计算。
+    pub cutoff_at: i64,
+    /// 固定顺序：older_than_7d, within_7d, all。
+    #[serde(default)]
+    pub buckets: Vec<AttachmentCleanupBucket>,
+    /// 最新 usage（回写 core attachment usage cache）。
+    pub usage: AttachmentUsageSnapshot,
+}
+
+/// POST /attachments/cleanup 请求体。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCleanupRequest {
+    /// 严格 token：older_than_7d / within_7d / all。
+    pub scope: String,
+}
+
+/// POST /attachments/cleanup 成功响应（重复调用幂等：removed=0 + 当前 usage）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCleanupResult {
+    /// 本次实际执行的范围 token。
+    pub scope: String,
+    /// 本次标删的文件数（重复清理为 0）。
+    #[serde(default)]
+    pub removed_files: u64,
+    /// 本次释放字节（重复清理为 0）。
+    #[serde(default)]
+    pub removed_bytes: u64,
+    /// 最新 usage（回写 core attachment usage cache）。
+    pub usage: AttachmentUsageSnapshot,
+}
+
 /// `{ok:true}` 最小确认响应（`/typing`、`/auth/logout` 等无业务负载的端点）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -815,15 +907,15 @@ pub struct CreateAgentRequest {
 
 /// `PATCH /agents/{id}` 请求体（05 §3.3；只带要改的字段，`None` = 不改）。
 ///
-/// owner app 可改 `name`/`avatar`/`visibility`；服务端忽略其它字段。R1 客户端只用到
-/// `name`（改名）与 `visibility=private`（把旧数据收紧为唯一可用可见性）。
+/// owner app 可改 `name`/`avatar`/`visibility`；服务端忽略其它字段。R1 客户端此前只用
+/// `name`（改名）与 `visibility=private`；2026-12-19 起头像入口也使用本请求的 avatar。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentRequest {
     /// 1–32 码点（`None` = 不改）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// 头像（`None` = 不改；R1 无头像入口）。
+    /// 头像（`None` = 不改；`Some("")` = 清空；trim/长度≤65535 字节由服务端校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     /// `private` / `friends` / `group`（`None` = 不改；R1 只允许 `private`）。
@@ -943,3 +1035,79 @@ pub type MessagePageResult = MessagePage;
 
 /// 单条消息别名（减少调用方 import 噪音）。
 pub type MessageDto = Message;
+
+// ---------------------------------------------------------------------
+// 群聊一期管理端点 DTO（group-chat-contract v1 §4；2026-12-20）
+// ---------------------------------------------------------------------
+
+/// Conversation.settings 的群聊三期字段（server domain.GroupSettings 同形）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSettings {
+    /// owner_only | all_members（一期只存，无账号邀请 API）。
+    #[serde(default)]
+    pub user_invite_policy: String,
+    /// 是否允许加自己的 agent（默认 true）。
+    #[serde(default)]
+    pub agent_invite_enabled: bool,
+    /// 群级人数上限（一期固定 50；不是服务端硬上限）。
+    #[serde(default)]
+    pub max_members: i64,
+}
+
+/// PATCH /groups/{gid}/settings 的补丁（只能这两项；None=未提供，不发送该字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_invite_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_invite_enabled: Option<bool>,
+}
+
+/// POST /groups 请求体（name 必须；agentIds 可选；settings 可选）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGroupRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<GroupSettingsPatch>,
+}
+
+/// PATCH /groups/{gid} 请求体。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameGroupRequest {
+    pub name: String,
+}
+
+/// POST /groups/{gid}/members 请求体。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddGroupMemberRequest {
+    pub agent_id: String,
+}
+
+/// group 管理端点（建群/改名/设置/加成员/移除/解散）的 Conversation 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupConversationResponse {
+    pub ok: bool,
+    pub group: Conversation,
+}
+
+/// PATCH /groups/{gid}/settings 响应（settings 为完整三字段快照）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSettingsResponse {
+    pub ok: bool,
+    pub settings: GroupSettings,
+}
+
+/// POST /groups/{gid}/dissolve 成功响应（无 group）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DissolveGroupResponse {
+    pub ok: bool,
+}

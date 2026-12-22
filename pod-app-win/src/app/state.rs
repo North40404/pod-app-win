@@ -1,5 +1,5 @@
 //! 应用状态层：启动选项、登录/找回表单、找回码/清空数据弹窗状态、浮层栈、
-//! 通知节流与平台纯函数件（不依赖 eframe 帧，便于单测）。
+//! 通知 host 投影（H2 NotificationGate flags/activeId/CoreMeta 投影）与平台纯函数件（不依赖 eframe 帧，便于单测）。
 //!
 //! 本模块只放「状态 + 纯函数」；动作与绘制分别在 [`super::actions`] / [`super::shell`]。
 
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::demo::ConversationId;
 use crate::ui::dialog;
 use crate::ui_prefs::CloseBehavior;
+use pod_core::runtime::{NotificationConversation, NotificationHost};
 
 /// 窗口标题（`desktop/01` §2.2：固定 `Pod`，聊天页在顶栏附当前会话名）。
 pub const APP_TITLE: &str = "Pod";
@@ -136,15 +137,6 @@ pub fn validate_auth_form(form: &LoginForm, mode: LoginMode) -> Result<(), Strin
 
 /// 一次性提示（状态条）停留时长，秒；对应 `desktop/02` §8.2 的「6s 自动消失」的简化值。
 pub(super) const NOTICE_SECONDS: f64 = 4.0;
-
-/// 同会话通知合并窗口（秒）：`desktop/01` §6.2 要求同会话短时间合并（本实现取 ≥1s）。
-pub(super) const TOAST_CONVERSATION_MIN_SECONDS: f64 = 1.0;
-
-/// 全局通知节流：每秒最多 3 条（`desktop/01` §6.2「全局每秒最多 3 条」）。
-pub(super) const TOAST_GLOBAL_MAX_PER_SECOND: u8 = 3;
-
-/// 通知正文摘要最大码点数（`desktop/01` §6.2「发送者 + 纯文本摘要」）。
-pub(super) const TOAST_BODY_MAX_CHARS: usize = 80;
 
 /// 隐藏/最小化态的心跳间隔（毫秒）：托盘 handler 与单实例 watcher 都会主动 `request_repaint`，
 /// 心跳只作「事件丢失/平台 handler 不可用」的保险（`06-平台集成参考` §2.6：降到 1s）。
@@ -373,6 +365,171 @@ pub struct ClearLocalDataDialog {
     pub error: Option<String>,
 }
 
+/// 附件清理范围（契约 `attachment-cleanup-contract-v0` §2/§3 的严格 token）。
+/// 客户端只透传 token；不做任何日期/资格/字节分桶计算。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttachmentCleanupScope {
+    /// 7 天外：`older_than_7d`。
+    #[default]
+    OlderThan7d,
+    /// 7 天内：`within_7d`。
+    Within7d,
+    /// 全部：`all`。
+    All,
+}
+
+impl AttachmentCleanupScope {
+    /// 下拉选项固定顺序（与 server buckets 顺序一致）。
+    pub const ALL: [Self; 3] = [Self::OlderThan7d, Self::Within7d, Self::All];
+
+    /// 下发给 core / server 的严格 token。
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::OlderThan7d => "older_than_7d",
+            Self::Within7d => "within_7d",
+            Self::All => "all",
+        }
+    }
+
+    /// 用户可见文案（UI 不做日期计算，仅按 server bucket 的 scope 展示）。
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OlderThan7d => "7 天外",
+            Self::Within7d => "7 天内",
+            Self::All => "全部",
+        }
+    }
+}
+
+/// 当前 scope 的 server 权威 bucket 数值（只读 preview；缺失按 0，绝不本地推算）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttachmentCleanupBucketAmount {
+    /// server 给出的可清理文件数。
+    pub file_count: u64,
+    /// server 给出的可清理字节数。
+    pub bytes: u64,
+}
+
+#[must_use]
+pub fn attachment_cleanup_bucket_amount(
+    preview: &pod_core::net::AttachmentCleanupPreview,
+    scope: AttachmentCleanupScope,
+) -> AttachmentCleanupBucketAmount {
+    preview
+        .buckets
+        .iter()
+        .find(|bucket| bucket.scope == scope.token())
+        .map_or_else(AttachmentCleanupBucketAmount::default, |bucket| {
+            AttachmentCleanupBucketAmount {
+                file_count: bucket.file_count,
+                bytes: bucket.bytes,
+            }
+        })
+}
+
+/// 附件清理弹窗阶段（纯内存；无持久缓存；关闭即丢）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentCleanupPhase {
+    /// 已发 preview 命令，等待 worker 回包。
+    LoadingPreview,
+    /// preview 失败：弹窗内显示错误 + 重试/取消。
+    PreviewError(String),
+    /// preview 就绪：下拉选 scope + 数量/字节 + 「清理…」。
+    Selecting,
+    /// 点「清理…」后的普通二次确认。
+    Confirming,
+    /// 已确认，cleanup 命令在途（loading，防双击）。
+    Submitting,
+    /// cleanup 失败：弹窗内显示错误 + 重试/取消。
+    SubmitError(String),
+}
+
+/// 「清理服务器附件」弹窗状态（一次打开一份；不落盘、不缓存 preview）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentCleanupDialog {
+    /// server preview（仅内存；成功/取消/关闭后丢弃）。
+    pub preview: Option<pod_core::net::AttachmentCleanupPreview>,
+    /// 当前选中的范围（默认 older_than_7d）；仅影响展示的 bucket。
+    pub scope: AttachmentCleanupScope,
+    /// 当前弹窗阶段。
+    pub phase: AttachmentCleanupPhase,
+    /// 发起 preview 的 worker command request id（过期回包忽略）。
+    pub preview_request: Option<u64>,
+    /// 发起 cleanup 的 worker command request id（过期回包忽略）。
+    pub submit_request: Option<u64>,
+}
+
+impl AttachmentCleanupDialog {
+    /// 新弹窗：已发 preview 请求（`request_id` 由 `command_with_id` 返回）。
+    #[must_use]
+    pub fn loading_preview(request_id: Option<u64>) -> Self {
+        Self {
+            preview: None,
+            scope: AttachmentCleanupScope::default(),
+            phase: AttachmentCleanupPhase::LoadingPreview,
+            preview_request: request_id,
+            submit_request: None,
+        }
+    }
+
+    /// preview 加载失败（入队失败/worker 错误）：弹窗内错误 + 重试。
+    #[must_use]
+    pub fn preview_error(message: impl Into<String>) -> Self {
+        Self {
+            preview: None,
+            scope: AttachmentCleanupScope::default(),
+            phase: AttachmentCleanupPhase::PreviewError(message.into()),
+            preview_request: None,
+            submit_request: None,
+        }
+    }
+
+    /// preview 成功 → 默认 `7 天外`、进入 Selecting（不自动清理）。
+    #[must_use]
+    pub fn from_preview(preview: pod_core::net::AttachmentCleanupPreview) -> Self {
+        Self {
+            preview: Some(preview),
+            scope: AttachmentCleanupScope::default(),
+            phase: AttachmentCleanupPhase::Selecting,
+            preview_request: None,
+            submit_request: None,
+        }
+    }
+
+    /// 当前 scope 的 server bucket 数量/字节（只读 server preview）。
+    #[must_use]
+    pub fn selected_bucket(&self) -> AttachmentCleanupBucketAmount {
+        self.preview
+            .as_ref()
+            .map_or_else(Default::default, |preview| {
+                attachment_cleanup_bucket_amount(preview, self.scope)
+            })
+    }
+}
+
+/// 设置「服务器附件」用量行（`已用 X / 配额 Y`；`quota_bytes<=0` 视为未读到 → 占位）。
+/// 字节口径完全复用现有 [`crate::attachment_send::format_bytes`]；usage 含 pending，
+/// 不能与 preview 的 attached buckets 求和比较。
+#[must_use]
+pub fn attachment_cleanup_usage_line(usage: &pod_core::net::AttachmentUsage) -> String {
+    let used = u64::try_from(usage.used_bytes.max(0)).unwrap_or(0);
+    if usage.quota_bytes > 0 {
+        let quota = u64::try_from(usage.quota_bytes).unwrap_or(0);
+        format!(
+            "已用 {} / 配额 {}",
+            crate::attachment_send::format_bytes(used),
+            crate::attachment_send::format_bytes(quota)
+        )
+    } else {
+        format!(
+            "已用 {} / 配额 —（读取中或暂不可用）",
+            crate::attachment_send::format_bytes(used)
+        )
+    }
+}
+
 /// 启动自动登录的 UI 状态（登录页显示「正在自动登录…」；事件到达即结束）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoLoginStatus {
@@ -514,6 +671,12 @@ pub struct CoreMeta {
     pub protocol_id: String,
     /// 本地/服务端高水位 `seq`（已读上报用）。
     pub last_seq: i64,
+    /// 数据库原始标题（空串保留；H2 通知 gate raw_title，不用 view 的空标题回退）。
+    pub raw_title: String,
+    /// 会话静音标记（H2 通知 gate：muted 抑制新消息通知）。
+    pub muted: bool,
+    /// 是否群聊（H2 通知 gate 群前缀；ConversationKind::Group）。
+    pub is_group: bool,
 }
 
 /// 动态内联编辑态（同一时刻只编辑一条）。
@@ -541,38 +704,83 @@ pub(super) struct PumpFlags {
 // 注：多显示器 clamp / 位置换算 / 物理像素↔点换算在 `platform::window_state`
 //（`WindowState` v2 + `clamp_position_to_monitors`），那里有自己的表驱动单测。
 
-/// 原生通知节流（`desktop/01` §6.2）：同会话 ≥1s 合并 + 全局每秒最多 3 条。
-#[derive(Default)]
-pub(super) struct ToastGate {
-    /// 会话 id → 上次弹通知的帧时间（秒）。
-    last_at: HashMap<String, f64>,
-    /// 当前秒桶（`frame_time` 取整）。
-    second: u64,
-    /// 当前秒桶内已弹条数。
-    count: u8,
+/// H2：组装 NotificationGate 的 host flags；通知开关 / 首次同步 ready / 可见性由 core gate 统一判定。
+/// （demo/quitting/tray 等非核心 host 前置仍在调用前拦截；不把 notifications_ready 变化当 reset。）
+#[must_use]
+pub(super) fn notification_host(
+    authenticated: bool,
+    notifications_enabled: bool,
+    notifications_ready: bool,
+    app_visible: bool,
+    active_conversation_id: Option<String>,
+) -> NotificationHost {
+    NotificationHost {
+        authenticated,
+        notifications_enabled,
+        system_enabled: notifications_ready,
+        app_visible,
+        active_conversation_id,
+    }
 }
 
-impl ToastGate {
-    /// 是否允许本次通知；`true` 时占用名额（调用方随后 `toast.show_for`）。
-    pub(super) fn allow(&mut self, conversation_id: &str, now: f64) -> bool {
-        let throttled = self
-            .last_at
-            .get(conversation_id)
-            .is_some_and(|last| now - *last < TOAST_CONVERSATION_MIN_SECONDS);
-        if throttled {
-            return false;
-        }
-        let second = now.max(0.0).floor() as u64;
-        if self.second != second {
-            self.second = second;
-            self.count = 0;
-        }
-        if self.count >= TOAST_GLOBAL_MAX_PER_SECOND {
-            return false;
-        }
-        self.count = self.count.saturating_add(1);
-        self.last_at.insert(conversation_id.to_owned(), now);
-        true
+/// A2 硬约束：active conversation id 仅在 **Shell + 会话 Tab** 时传当前选中的协议 id；
+/// Settings/联系人/动态/网盘等 Tab 一律 None（即使 selected 仍保留旧值，也不得抑制通知）。
+/// Pod系统选中统一成 core 哨兵 `pod_system`（route id `pod-system` 仍只用于 toast 点击）。
+#[must_use]
+pub(super) fn notification_active_conversation_id(
+    screen: crate::route::Screen,
+    nav: crate::route::NavSection,
+    selected: Option<ConversationId>,
+    core_meta: &HashMap<ConversationId, CoreMeta>,
+) -> Option<String> {
+    if screen != crate::route::Screen::Shell || nav != crate::route::NavSection::Conversations {
+        return None;
+    }
+    let selected = selected?;
+    if selected == crate::pod_system::POD_SYSTEM_VIEW_ID {
+        return Some(pod_core::runtime::POD_SYSTEM_CONVERSATION_ID.to_owned());
+    }
+    core_meta
+        .get(&selected)
+        .map(|meta| meta.protocol_id.clone())
+}
+
+/// H2：由 CoreMeta（raw_title/muted/is_group）+ 视图 unread 构造 NotificationConversation；
+/// core meta 缺失时按设计用 Default（不拿 view.title 的 conversationId 回退当标题）。
+#[must_use]
+pub(super) fn notification_conversation_for(
+    meta: Option<&CoreMeta>,
+    unread: u32,
+) -> NotificationConversation {
+    match meta {
+        Some(meta) => NotificationConversation {
+            is_group: meta.is_group,
+            title: meta.raw_title.clone(),
+            unread_count: i64::from(unread),
+            muted: meta.muted,
+        },
+        None => NotificationConversation::default(),
+    }
+}
+
+/// H2：core NotificationContent.conversation_id → Windows toast 点击路由。
+/// Pod系统统一 `pod_system`；Windows 内部 route id `pod-system` 只在展示/点击映射保留。
+#[must_use]
+pub(super) fn notification_toast_route(conversation_id: &str) -> &str {
+    if conversation_id == pod_core::runtime::POD_SYSTEM_CONVERSATION_ID {
+        crate::pod_system::POD_SYSTEM_ROUTE_ID
+    } else {
+        conversation_id
+    }
+}
+
+/// H2：host 单调毫秒（来自 egui `frame_time` 秒）。负值/非有限值按 0。
+#[must_use]
+pub(super) fn notification_now_ms(frame_time: f64) -> u64 {
+    if frame_time.is_finite() && frame_time > 0.0 {
+        (frame_time * 1000.0).floor() as u64
+    } else {
+        0
     }
 }
 
@@ -658,24 +866,10 @@ pub const fn overlay_escape_closes(layer: OverlayLayer) -> bool {
 ///
 /// 输入框焦点 / IME 组合态 / 弹窗遮挡由动作层上下文保证；演示模式、鉴权、幂等键等分支
 /// 仍由 [`PodApp::send_draft`] 处理（键盘与点击「发送」共用同一个出口）。
+#[cfg(test)]
 #[must_use]
 pub(super) fn can_send_draft(draft: &str, send_in_flight: u32) -> bool {
     !draft.trim().is_empty() && send_in_flight == 0
-}
-
-/// 通知正文：`发送者：首行摘要`（超长按码点截断加省略号，`desktop/01` §6.2）。
-pub(super) fn notification_body(author: &str, text: &str) -> String {
-    let first_line = text.lines().next().unwrap_or_default().trim();
-    let summary: String = first_line.chars().take(TOAST_BODY_MAX_CHARS).collect();
-    let suffix = if first_line.chars().count() > TOAST_BODY_MAX_CHARS {
-        "…"
-    } else {
-        ""
-    };
-    if author.is_empty() {
-        return format!("{summary}{suffix}");
-    }
-    format!("{author}：{summary}{suffix}")
 }
 
 /// 读取诊断用自动退出阈值（毫秒 → 秒）；非法/非正值忽略。

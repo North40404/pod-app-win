@@ -18,19 +18,24 @@ use super::*;
 
 // 按主题拆分的测试子模块（仅 test 构建）。
 mod agents;
+mod attachment_cleanup;
 mod attachments;
 mod auth;
-mod backfill;
 mod conversations;
 mod device_request;
 mod downloads;
 mod enrollment;
+mod groups;
 mod messages;
 mod moments;
+mod older_messages;
+mod profile;
 mod reconcile;
 mod session_epoch;
 mod state;
+mod sync_maintenance;
 mod trust;
+mod uploads;
 
 /// 预置「延迟 + 响应」脚本的假传输（模拟网络/慢网/超时；全程不联网）。
 struct ScriptTransport {
@@ -42,6 +47,8 @@ struct ScriptTransport {
     methods: Mutex<Vec<HttpMethod>>,
     /// 请求体（与 `requests` 同序；断言上送字段用，如「注册 body 无 username」）。
     bodies: Mutex<Vec<Option<Vec<u8>>>>,
+    /// 上传请求的 X-Upload-Id（仅记录带该头的请求；task-54 key 复用/跨重启回归）。
+    upload_keys: Mutex<Vec<String>>,
 }
 
 /// 流式附件响应：每次推进一块字节，块间 `delay` 睡眠（可被 cancel 丢弃 future 中止）。
@@ -59,6 +66,7 @@ impl ScriptTransport {
             requests: Mutex::new(Vec::new()),
             methods: Mutex::new(Vec::new()),
             bodies: Mutex::new(Vec::new()),
+            upload_keys: Mutex::new(Vec::new()),
         }
     }
 
@@ -172,6 +180,11 @@ impl ScriptTransport {
         lock(&self.requests).clone()
     }
 
+    /// 全部上传请求的 X-Upload-Id（按请求发生顺序；重试/重启回归用）。
+    fn upload_keys(&self) -> Vec<String> {
+        lock(&self.upload_keys).clone()
+    }
+
     /// 全部请求方法（与 `urls()` 同序）。
     fn methods(&self) -> Vec<HttpMethod> {
         lock(&self.methods).clone()
@@ -197,6 +210,9 @@ impl HttpTransport for ScriptTransport {
         &'a self,
         request: HttpRequest,
     ) -> BoxFuture<'a, Result<HttpResponse, CoreError>> {
+        if let Some(upload_id) = request.header("X-Upload-Id") {
+            lock(&self.upload_keys).push(upload_id.to_owned());
+        }
         lock(&self.requests).push(request.url.clone());
         lock(&self.methods).push(request.method);
         lock(&self.bodies).push(request.body.clone());
@@ -531,14 +547,14 @@ fn login_and_sync(handle: &WorkerHandle, transport: &ScriptTransport) -> Vec<Wor
 
 /// 构造一个未 spawn 的 `Worker`（内存库 + 注入传输 + 内存密钥端口）与事件接收端。
 ///
-/// 供 `backfill` / `reconcile` / `device_request` / `downloads` 等直接驱动 `Worker`
+/// 供 `sync_maintenance` / `reconcile` / `device_request` / `downloads` 等直接驱动 `Worker`
 /// 内部方法的测试共用（会启动后台下载线程；不启动 worker 主循环）。
 fn manual_worker(transport: Arc<ScriptTransport>) -> (Worker, Receiver<WorkerEventEnvelope>) {
     let mut config = WorkerConfig::in_memory(transport);
     config.tick = Duration::from_millis(5);
     config.cancel_poll = Duration::from_millis(5);
     config.enrollment_poll = Duration::from_millis(10);
-    // 测试退避缩短（生产 = 500ms/1s）：in_memory 已设为 1ms/2ms，这里显式钉住。
+    // 测试退避缩短（生产由 core SyncSchedulerConfig 默认 500ms/1s）：in_memory 用 1ms/2ms。
     config.backfill_max_attempts = 3;
     config.backfill_backoff = [Duration::from_millis(1), Duration::from_millis(2)];
     let (tx, rx) = mpsc::channel();

@@ -161,6 +161,8 @@ pub struct Message {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 `messageId`（`m{n}`）。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq（与 reply_to_id 成对）。
+    pub reply_to_seq: Option<i64>,
     /// 本地状态。
     pub state: MessageState,
     /// 是否本账号本人发出（`is_mine`；自己 agent 的消息为 `false`）。
@@ -190,6 +192,7 @@ impl Message {
             attachments: dto.attachments.clone(),
             mentions: dto.mentions.clone(),
             reply_to_id: dto.reply_to.as_ref().map(|reply| reply.message_id.clone()),
+            reply_to_seq: dto.reply_to.as_ref().map(|reply| reply.seq),
             state: MessageState::Synced,
             is_mine,
             created_at,
@@ -213,6 +216,7 @@ impl Message {
         attachments: Vec<MessageAttachment>,
         mentions: Vec<MemberRef>,
         reply_to_id: Option<String>,
+        reply_to_seq: Option<i64>,
         created_at: i64,
     ) -> Self {
         Self {
@@ -229,6 +233,7 @@ impl Message {
             attachments,
             mentions,
             reply_to_id,
+            reply_to_seq,
             state: MessageState::Pending,
             is_mine: true,
             created_at,
@@ -265,6 +270,7 @@ impl Message {
         self.attachments = dto.attachments.clone();
         self.mentions = dto.mentions.clone();
         self.reply_to_id = dto.reply_to.as_ref().map(|reply| reply.message_id.clone());
+        self.reply_to_seq = dto.reply_to.as_ref().map(|reply| reply.seq);
     }
 
     /// 转为协议 DTO（仅已确认行）。
@@ -272,12 +278,12 @@ impl Message {
     /// 本地只存 `reply_to_id`（`messageId`），协议 `replyTo` 还需要 `seq`；调用方
     /// 若知道被引用消息的 seq 一并传入，否则 `replyTo` 置空（UI 展示引用需另行查询）。
     #[must_use]
-    pub fn to_dto(&self, reply_seq: Option<i64>) -> Option<MessageDto> {
+    pub fn to_dto(&self) -> Option<MessageDto> {
         if !self.is_confirmed() {
             return None;
         }
         let message_id = self.message_id.clone()?;
-        let reply_to = match (&self.reply_to_id, reply_seq) {
+        let reply_to = match (&self.reply_to_id, self.reply_to_seq) {
             (Some(target), Some(seq)) => Some(ReplyRef {
                 message_id: target.clone(),
                 seq,

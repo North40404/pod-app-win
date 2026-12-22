@@ -115,6 +115,8 @@ pub struct OutboxEntry {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 `messageId`（`m{n}`）。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq（与 reply_to_id 成对；旧值可为 None）。
+    pub reply_to_seq: Option<i64>,
     /// 本地时间（乐观行 `at_ms` 的种子）。
     pub local_at: i64,
     /// 已尝试次数（每次失败 +1；成功/放弃不再增加）。
@@ -153,6 +155,7 @@ impl OutboxEntry {
             attachments,
             mentions,
             reply_to_id,
+            reply_to_seq: None,
             local_at,
             attempts: 0,
             next_attempt_at: 0,

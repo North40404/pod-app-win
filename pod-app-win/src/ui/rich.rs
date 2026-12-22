@@ -347,6 +347,9 @@ mod tests {
             delivery: DeliveryState::Synced,
             client_msg_id: None,
             message_id: None,
+            reply_to_id: None,
+            reply_to_seq: None,
+            quote_preview: None,
         }
     }
 

@@ -41,6 +41,13 @@ impl PodApp {
             ));
         }
         self.pump_worker_events();
+        self.prune_unavailable_attachment_uploads();
+        // 异步文件选择器：后台线程完成后在此收路径 → worker 预检/入队；等待期间 100ms 兜底重绘。
+        self.poll_attachment_picker();
+        self.poll_attachment_clipboard_probe();
+        if self.attachment_picker.is_some() || self.attachment_clipboard_probe.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.periodic_sync(self.frame_time);
         // 诊断冒烟：到点走与托盘「退出 Pod」完全相同的有序退出路径（§2.8）。
         if let Some(exit_after) = self.auto_exit_after
@@ -535,46 +542,74 @@ impl PodApp {
         self.sync_from_server(self.frame_time, false);
     }
 
-    /// 新消息通知（§6.2）：窗口不可见（最小化/隐藏到托盘）或不是当前会话时弹原生 toast；
-    /// 同会话 ≥1s 合并、全局每秒 ≤3 条；点击经 `ToastActivated` 进会话（§6.5）。
-    ///
-    /// 「是否通知」是 UI 组合状态，core 不感知（§7.6）；失败由平台层记日志降级、不崩 UI。
-    pub(super) fn maybe_notify(&mut self, message: &MessageRow) {
-        if self.demo_mode || !self.notifications_ready || self.quitting {
-            return;
-        }
-        if !self.ui_settings.notifications {
-            // 设置页「桌内通知」关闭：不弹 toast（未读/托盘 tooltip 仍正常更新）。
-            return;
-        }
-        if !self.authenticated() {
-            return;
-        }
+    /// H2：core NotificationHost 快照（host flags 如实传入；A2 activeId 仅 Shell+会话 Tab）。
+    pub(super) fn notification_host_for_current_session(&self) -> NotificationHost {
+        notification_host(
+            self.authenticated(),
+            self.ui_settings.notifications,
+            self.notifications_ready,
+            self.window_visible,
+            notification_active_conversation_id(
+                self.screen,
+                self.nav,
+                self.selected,
+                &self.core_meta,
+            ),
+        )
+    }
+
+    /// H2：host 单调毫秒（egui `frame_time` 秒 → ms；gate 的节流/去重时钟）。
+    pub(super) fn notification_time_ms(&self) -> u64 {
+        notification_now_ms(self.frame_time)
+    }
+
+    fn notification_conversation_for_message(
+        &self,
+        message: &MessageRow,
+    ) -> NotificationConversation {
         let view_id = view::view_id(&message.conversation_id);
-        let viewing_current = self.screen == Screen::Shell && self.selected == Some(view_id);
-        if self.window_visible && viewing_current {
-            // 正在前台看这个会话：不打扰（§6.2）。
-            return;
-        }
-        if !self
-            .toast_gate
-            .allow(&message.conversation_id, self.frame_time)
-        {
-            return;
-        }
-        let title = self
+        let unread = self
             .conversations
             .iter()
             .find(|conversation| conversation.id == view_id)
-            .map_or_else(
-                || message.conversation_id.clone(),
-                |conversation| conversation.title.clone(),
-            );
-        let author = view::message(message).author;
-        let body = notification_body(&author, &message.text);
+            .map_or(0, |conversation| conversation.unread);
+        notification_conversation_for(self.core_meta.get(&view_id), unread)
+    }
+
+    /// H2：所有 CoreEvent::ReadUpdated 都过 gate；Windows 原生 toast 暂无按会话取消 API，
+    /// Cancel 按设计 §8 允许忽略（gate 内 ReadUpdated 不清 dedupe，只按 read_seq 决定）。
+    pub(super) fn dispatch_read_updated_notification(
+        &mut self,
+        conversation_id: String,
+        read_seq: i64,
+        peer: bool,
+    ) {
+        let host = self.notification_host_for_current_session();
+        let action = self.notification_gate.dispatch(
+            NotificationInput::ReadUpdated {
+                conversation_id,
+                read_seq,
+                peer,
+            },
+            &host,
+            self.notification_time_ms(),
+        );
+        if let NotificationAction::Cancel { conversation_id } = action {
+            // 无 cancel API：仅文档化返回值；点开/已读本身由 host 现有路由处理。
+            let _ = conversation_id;
+        }
+    }
+
+    /// H2：按 core NotificationContent 弹原生 toast；title/body 完全来自 gate（不再 host 拼接）。
+    pub(super) fn show_notification_content(
+        &mut self,
+        content: &NotificationContent,
+        notice_prefix: &str,
+    ) {
+        let route = notification_toast_route(&content.conversation_id);
         match self
             .toast
-            .show_for(Some(&message.conversation_id), &title, &body)
+            .show_for(Some(route), &content.title, &content.body)
         {
             Ok(()) => {}
             Err(error) => {
@@ -585,10 +620,35 @@ impl PodApp {
                     ToastError::Busy => "通知过密，已降级为页内提示".to_owned(),
                     other => other.to_string(),
                 };
-                self.set_notice(format!("新消息（{detail}）"), now);
+                self.set_notice(format!("{notice_prefix}（{detail}）"), now);
                 self.attention_request = true;
-                warn!("app", "原生通知降级（消息仍在会话里）：{detail}");
+                warn!(
+                    "app",
+                    "原生通知降级（{notice_prefix}，内容仍在会话/页内）：{detail}"
+                );
             }
+        }
+    }
+
+    /// H2 新消息通知：host flags + 当前会话 + raw_title/muted/is_group → core NotificationGate
+    /// `MessageAppended` → 只按 `Show` 的 NotificationContent 展示。seq>0 / sender SYSTEM /
+    /// muted / 去重 / 1s·3每秒节流 / 文案与截断全部在 core；demo/quitting 仍为 host 前置。
+    pub(super) fn maybe_notify(&mut self, message: &MessageRow) {
+        if self.demo_mode || self.quitting {
+            return;
+        }
+        let host = self.notification_host_for_current_session();
+        let conversation = self.notification_conversation_for_message(message);
+        let input = NotificationInput::MessageAppended {
+            message: NotificationMessage::from(message),
+            replay: false,
+            conversation,
+        };
+        let action = self
+            .notification_gate
+            .dispatch(input, &host, self.notification_time_ms());
+        if let NotificationAction::Show(content) = action {
+            self.show_notification_content(&content, "新消息");
         }
     }
 }

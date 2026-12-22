@@ -50,6 +50,7 @@ impl PodApp {
                 UiEffect::ClearSessionRecord => self.clear_session_record(),
                 UiEffect::ResetAfterLogout => self.reset_after_logout(),
                 UiEffect::ClearWorkerHandle => self.worker = None,
+                UiEffect::PersistProfileSession => self.persist_profile_session(),
                 UiEffect::DeliverAttachmentReady { file_id, image } => {
                     attachments::deliver_ready(file_id, image);
                 }
@@ -77,12 +78,20 @@ impl PodApp {
                 UiEffect::SelectConversation(id) => self.select_conversation(id),
                 UiEffect::ConsumePendingRoute => self.consume_pending_route(),
                 UiEffect::MaybeNotify(message) => self.maybe_notify(&message),
+                UiEffect::NotificationReadUpdated {
+                    conversation_id,
+                    read_seq,
+                    peer,
+                } => self.dispatch_read_updated_notification(conversation_id, read_seq, peer),
                 UiEffect::OnDeviceRequest(fields) => self.on_device_request_event(fields),
                 UiEffect::CompleteAuthentication {
                     auth,
                     submitted_server,
                     source,
                 } => {
+                    // H2：登录完成（新认证会话）是 NotificationGate 的 Reset 边界；
+                    // notifications_ready false→true 只是 host 输入，不是 Reset 时点。
+                    self.notification_gate.reset();
                     self.login.account_id = auth.account_id.clone();
                     self.save_session(&auth, &submitted_server);
                     let has_recovery_seed = auth.recovery_seed.is_some();
@@ -91,6 +100,8 @@ impl PodApp {
                     self.device_name_sync_pending = true;
                     self.refresh_trust();
                     self.refresh_moments();
+                    // 登录成功后刷新附件 limits/usage（预检/配额显示用；失败保留默认）。
+                    self.request_attachment_meta_refresh();
                     if has_recovery_seed {
                         self.show_recovery_modal(&auth, source);
                     }

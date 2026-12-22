@@ -60,18 +60,23 @@ pub mod transport;
 pub use auth::{AuthIdentity, AuthSession};
 pub use client::{ApiClient, MessageAnchor, RecoverParams, SessionInfo, normalize_base_url};
 pub use dto::{
-    AccountProfile, Agent, AgentAttachment, AgentListResponse, AgentResponse, AttachmentFile,
-    AttachmentUsage, ChallengeResponse, CreateAgentRequest, DeviceInfo, DeviceListResponse,
-    DeviceRegistration, DeviceRenameRequest, DeviceRequestApproveRequest,
-    DeviceRequestApproveResponse, DeviceRequestCreateRequest, DeviceRequestCreateResponse,
-    DeviceRequestListResponse, DeviceRequestRejectRequest, DeviceRequestStatus, Harness,
-    HarnessAgentRef, InfoLimits, InfoResponse, IssuedToken, LoginResponse, RecoverRequest,
-    RecoveryProof, RegisterHarnessRequest, RegisterHarnessResponse, RegisterRequest,
-    RegisterResponse, SyncDoc, SyncResponse, UpdateAgentRequest, UploadAttachmentResponse,
+    ATTACHMENT_CLEANUP_SCOPES, AccountProfile, AddGroupMemberRequest, Agent, AgentAttachment,
+    AgentListResponse, AgentResponse, AttachmentCleanupBucket, AttachmentCleanupPreview,
+    AttachmentCleanupRequest, AttachmentCleanupResult, AttachmentFile, AttachmentUsage,
+    AttachmentUsageResponse, AttachmentUsageSnapshot, ChallengeResponse, CreateAgentRequest,
+    CreateGroupRequest, DeviceInfo, DeviceListResponse, DeviceRegistration, DeviceRenameRequest,
+    DeviceRequestApproveRequest, DeviceRequestApproveResponse, DeviceRequestCreateRequest,
+    DeviceRequestCreateResponse, DeviceRequestListResponse, DeviceRequestRejectRequest,
+    DeviceRequestStatus, DissolveGroupResponse, GroupConversationResponse, GroupSettings,
+    GroupSettingsPatch, GroupSettingsResponse, Harness, HarnessAgentRef, InfoLimits, InfoResponse,
+    IssuedToken, LoginResponse, RecoverRequest, RecoveryProof, RegisterHarnessRequest,
+    RegisterHarnessResponse, RegisterRequest, RegisterResponse, RenameGroupRequest, SyncDoc,
+    SyncResponse, UpdateAgentRequest, UpdateProfileRequest, UpdateProfileResponse,
+    UploadAttachmentResponse,
 };
 pub use transport::{
     BoxFuture, HttpMethod, HttpRequest, HttpResponse, HttpTransport, MemoryTransport,
-    ReqwestTransport,
+    ReqwestTransport, UploadFileBody,
 };
 
 /// 网络层 User-Agent（不含账号/token 等敏感信息；与 `sync` 一致）。

@@ -1308,6 +1308,43 @@ async fn update_agent_patches_only_provided_fields() {
 }
 
 #[tokio::test]
+async fn update_agent_patches_avatar_only_body_and_parses_avatar() {
+    let (client, transport) = authed_client();
+    transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "agent": {
+            "agentId": "a7",
+            "ownerAccountId": "acc0000000001",
+            "name": "新名字",
+            "avatar": "data:image/png;base64,AAAA",
+            "visibility": "private",
+            "createdAt": 1_766_580_000_000_i64,
+            "deletedAt": null,
+            "online": false,
+            "attachment": null
+        }
+    }));
+    let request = super::dto::UpdateAgentRequest {
+        name: None,
+        avatar: Some("data:image/png;base64,AAAA".to_owned()),
+        visibility: None,
+    };
+    let agent = client.update_agent("a7", &request).await.expect("更新头像");
+    assert_eq!(agent.avatar, "data:image/png;base64,AAAA");
+    let recorded = transport.requests();
+    assert_eq!(recorded[0].method, HttpMethod::Patch);
+    assert_eq!(recorded[0].url, format!("{BASE}/agents/a7"));
+    let body: serde_json::Value =
+        serde_json::from_slice(recorded[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["avatar"], "data:image/png;base64,AAAA");
+    assert!(body.get("name").is_none(), "avatar-only 不带 name：{body}");
+    assert!(
+        body.get("visibility").is_none(),
+        "avatar-only 不带 visibility：{body}"
+    );
+}
+
+#[tokio::test]
 async fn update_agent_maps_server_errors_to_protocol_codes() {
     let (client, transport) = authed_client();
     transport.respond_error(403, "forbidden_owner", "只有 owner 能修改该 agent");

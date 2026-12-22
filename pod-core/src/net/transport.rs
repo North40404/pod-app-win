@@ -18,8 +18,11 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 
@@ -57,6 +60,15 @@ impl HttpMethod {
     }
 }
 
+/// 流式文件上传 body 引用：路径 **只留在本地传输层，不进 HTTP 头/日志**。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadFileBody {
+    /// 本地文件路径。
+    pub path: PathBuf,
+    /// 文件实际字节数（Content-Length / 进度总量）。
+    pub size: u64,
+}
+
 /// 一次 HTTP 请求（绝对 URL + 头 + 可选 body）。
 ///
 /// `Debug` 脱敏（见模块文档）：`Authorization` 头与请求体内容不输出。
@@ -70,6 +82,8 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// 请求体字节（JSON 或裸文件字节；`None` = 无 body）。
     pub body: Option<Vec<u8>>,
+    /// 上传专用：按路径流式发送文件（`body` 必须为 `None`）；不读整文件入内存。
+    pub file_body: Option<UploadFileBody>,
 }
 
 impl HttpRequest {
@@ -81,6 +95,7 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             body: None,
+            file_body: None,
         }
     }
 
@@ -98,6 +113,16 @@ impl HttpRequest {
     #[must_use]
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = Some(body.into());
+        self
+    }
+
+    /// 设置上传文件 body（流式；`Content-Length` 由调用方设为 `size`）。
+    #[must_use]
+    pub fn with_file_body(mut self, path: impl Into<PathBuf>, size: u64) -> Self {
+        self.file_body = Some(UploadFileBody {
+            path: path.into(),
+            size,
+        });
         self
     }
 
@@ -137,6 +162,7 @@ impl fmt::Debug for HttpRequest {
             .field("url", &self.url)
             .field("headers", &headers)
             .field("body_len", &self.body.as_ref().map(Vec::len))
+            .field("file_size", &self.file_body.as_ref().map(|file| file.size))
             .finish()
     }
 }
@@ -209,6 +235,58 @@ pub trait HttpTransport: Send + Sync + 'static {
         &'a self,
         request: HttpRequest,
     ) -> BoxFuture<'a, Result<HttpResponse, CoreError>>;
+
+    /// 发送一次流式文件上传并回报已写出的字节数（0..=total）。
+    ///
+    /// 约定：
+    /// - 请求的 `file_body` 必须由实现按块读取并发送，**不得把整文件读入 Vec**（生产实现）；
+    /// - 测试/自定义 transport 默认实现可退化为读文件后调用 `execute`（仅测试便利）；
+    /// - `progress(sent,total)` 单调、total 为文件大小；是否节流由调用方做；
+    /// - 调用方 drop 返回的 future 即取消请求（reqwest 中止连接）。
+    fn execute_upload_with_progress<'a>(
+        &'a self,
+        mut request: HttpRequest,
+        progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<HttpResponse, CoreError>> {
+        let file_body = request.file_body.take();
+        Box::pin(async move {
+            if let Some(file) = file_body {
+                let mut source = match std::fs::File::open(&file.path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        return Err(CoreError::Transport {
+                            kind: TransportKind::Http,
+                            message: format!("打开上传文件失败：{error}"),
+                            retryable: false,
+                        });
+                    }
+                };
+                let mut buffer = vec![0_u8; 64 * 1024];
+                let mut bytes = Vec::with_capacity(
+                    usize::try_from(file.size).unwrap_or(0).min(8 * 1024 * 1024),
+                );
+                loop {
+                    let read = match std::io::Read::read(&mut source, &mut buffer) {
+                        Ok(read) => read,
+                        Err(error) => {
+                            return Err(CoreError::Transport {
+                                kind: TransportKind::Http,
+                                message: format!("读取上传文件失败：{error}"),
+                                retryable: false,
+                            });
+                        }
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                    progress(bytes.len() as u64, file.size);
+                }
+                request.body = Some(bytes);
+            }
+            self.execute(request).await
+        })
+    }
 
     /// 发送一次下载请求并在收到字节时回报进度（`received`、`total` 可未知）。
     ///
@@ -308,6 +386,110 @@ impl HttpTransport for ReqwestTransport {
                 headers,
                 body,
             })
+        })
+    }
+
+    fn execute_upload_with_progress<'a>(
+        &'a self,
+        mut request: HttpRequest,
+        progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<HttpResponse, CoreError>> {
+        Box::pin(async move {
+            let Some(file) = request.file_body.take() else {
+                return self.execute(request).await;
+            };
+            let total = file.size;
+            let source = match tokio::fs::File::open(&file.path).await {
+                Ok(source) => source,
+                Err(error) => {
+                    return Err(CoreError::Transport {
+                        kind: TransportKind::Http,
+                        message: format!("打开上传文件失败：{error}"),
+                        retryable: false,
+                    });
+                }
+            };
+            let sent = Arc::new(AtomicU64::new(0));
+            let sent_stream = Arc::clone(&sent);
+            let stream =
+                futures_util::stream::unfold((source, 0_u64), move |(mut source, offset)| {
+                    let sent_counter = Arc::clone(&sent_stream);
+                    async move {
+                        let mut buffer = vec![0_u8; 64 * 1024];
+                        match tokio::io::AsyncReadExt::read(&mut source, &mut buffer).await {
+                            Ok(0) => None,
+                            Ok(read) => {
+                                let next = offset + read as u64;
+                                sent_counter.store(next, Ordering::SeqCst);
+                                Some((
+                                    Ok::<Vec<u8>, std::io::Error>(buffer[..read].to_vec()),
+                                    (source, next),
+                                ))
+                            }
+                            Err(error) => Some((Err(error), (source, offset))),
+                        }
+                    }
+                });
+            let mut builder = self
+                .client
+                .request(reqwest::Method::POST, &request.url)
+                .timeout(Duration::from_secs(35 * 60))
+                .body(reqwest::Body::wrap_stream(stream));
+            for (name, value) in &request.headers {
+                if name.eq_ignore_ascii_case("content-length") {
+                    continue;
+                }
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            builder = builder.header("Content-Length", total.to_string());
+            let send = async move {
+                let response = builder
+                    .send()
+                    .await
+                    .map_err(|error| map_reqwest_error(&error))?;
+                let status = response.status().as_u16();
+                let headers = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                    })
+                    .collect();
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|error| map_reqwest_error(&error))?
+                    .to_vec();
+                Ok::<HttpResponse, CoreError>(HttpResponse {
+                    status,
+                    headers,
+                    body,
+                })
+            };
+            tokio::pin!(send);
+            let mut last = 0_u64;
+            loop {
+                tokio::select! {
+                    result = &mut send => {
+                        let result = result?;
+                        let sent_now = sent.load(Ordering::SeqCst);
+                        if sent_now > last {
+                            progress(sent_now, total);
+                        }
+                        return Ok(result);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        let sent_now = sent.load(Ordering::SeqCst);
+                        if sent_now > last {
+                            last = sent_now;
+                            progress(last, total);
+                        }
+                    }
+                }
+            }
         })
     }
 

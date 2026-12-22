@@ -12,24 +12,30 @@
 use std::time::Duration;
 
 use crate::config::{CoreConfig, ServerProfile};
-use crate::db::{Conversation, MessagePage, MessageRow};
+use crate::db::{Conversation, MessagePage, MessageRow, WindowStateRow};
 use crate::moments::{Moment, MomentPage};
-use crate::net::{AccountProfile, DeviceInfo, DeviceRequestStatus, SessionInfo};
+use crate::net::{
+    AccountProfile, DeviceInfo, DeviceRequestStatus, GroupSettings, GroupSettingsPatch, SessionInfo,
+};
 use crate::protocol::frames::TypingState;
-use crate::protocol::types::{MemberRef, MessageAttachment};
+use crate::protocol::types::{AttachmentKind, MemberRef, MessageAttachment, Sender};
+use crate::runtime::message_context::{ContextMessage, MessageContextWindow};
 use crate::runtime::query::{EarlierPage, QueryOutcome};
 use crate::runtime::{
     AgentAttachState, AgentSummary, AuthOutcome, BackfillOutcome, CoreIdentity,
-    DeviceEnrollmentInfo, Event, LoginOutcome, SessionState, StoredIdentity,
+    DeviceEnrollmentInfo, Event, LoginOutcome, OlderHistoryOutcome, SessionState, StoredIdentity,
+    WarmStartOutcome,
 };
 use crate::sync::SyncPhase as ConnectionPhase;
 
 use super::dto::{
     FfiAbiInfo, FfiAccountInfo, FfiAgentSummary, FfiAttachmentInfo, FfiAuthSession,
-    FfiBackfillResult, FfiConversationMember, FfiConversationSummary, FfiCoreConfig, FfiDeviceInfo,
-    FfiEvent, FfiLoginResult, FfiMemberRef, FfiMessage, FfiMessagePage, FfiMessageSender,
-    FfiMoment, FfiMomentAuthor, FfiMomentPage, FfiNewDeviceEnrollment, FfiPendingRequest,
-    FfiSessionState, FfiStoredIdentity, FfiSyncPhase,
+    FfiBackfillResult, FfiContextMessage, FfiConversationMember, FfiConversationSummary,
+    FfiCoreConfig, FfiDeviceInfo, FfiEvent, FfiGroupSettings, FfiGroupSettingsPatch,
+    FfiLoginResult, FfiMemberRef, FfiMessage, FfiMessageContextWindow, FfiMessagePage,
+    FfiMessageSender, FfiMoment, FfiMomentAuthor, FfiMomentPage, FfiNewDeviceEnrollment,
+    FfiOlderHistoryOutcome, FfiPendingRequest, FfiPendingWarm, FfiSessionState, FfiStoredIdentity,
+    FfiSyncPhase, FfiWarmStartOutcome,
 };
 use super::error::auth_reason_tag;
 
@@ -237,6 +243,21 @@ impl From<MessageAttachment> for FfiAttachmentInfo {
     }
 }
 
+impl From<FfiAttachmentInfo> for MessageAttachment {
+    /// FFI 附件快照 -> local MessageAttachment（只用于 send_text_with_attachments）。
+    /// kind 走 tolerant 线上串；非 chat 会被 core validate_chat_attachment_refs 拒绝。
+    fn from(attachment: FfiAttachmentInfo) -> Self {
+        Self {
+            kind: AttachmentKind::from_wire(&attachment.kind),
+            id: attachment.file_id,
+            name: attachment.name,
+            size: attachment.size,
+            mime: attachment.mime,
+            duration_ms: attachment.duration_ms,
+        }
+    }
+}
+
 impl From<MemberRef> for FfiMemberRef {
     fn from(member: MemberRef) -> Self {
         Self {
@@ -262,6 +283,7 @@ impl From<MessageRow> for FfiMessage {
             attachments,
             mentions,
             reply_to_id,
+            reply_to_seq,
             state,
             is_mine,
             created_at: _,
@@ -287,6 +309,7 @@ impl From<MessageRow> for FfiMessage {
                 .collect(),
             mentions: mentions.into_iter().map(FfiMemberRef::from).collect(),
             reply_to_id,
+            reply_to_seq,
         }
     }
 }
@@ -363,8 +386,44 @@ pub fn conversation_to_ffi(conversation: &Conversation, read_seq: i64) -> FfiCon
                 role: member.role.as_str().to_owned(),
                 display_name: member.display_name.clone(),
                 avatar: avatar_opt(member.avatar.clone()),
+                joined_at: member.joined_at,
             })
             .collect(),
+        settings: group_settings_from_conversation(conversation),
+    }
+}
+
+/// 从 `Conversation.settings` 单一来源投影群设置；仅 `type=group` 才返回 Some。
+///
+/// 非 group 即使 settings_json 残留 group 形状也绝不暴露（防第二份真值）；group 的
+/// settings 为 null/非对象（异常旧数据）→ None；缺字段按 core `GroupSettings` serde 默认。
+fn group_settings_from_conversation(conversation: &Conversation) -> Option<FfiGroupSettings> {
+    if conversation.conversation_type.as_str() != "group" {
+        return None;
+    }
+    serde_json::from_value::<GroupSettings>(conversation.settings.clone())
+        .ok()
+        .map(FfiGroupSettings::from)
+}
+
+impl From<GroupSettings> for FfiGroupSettings {
+    /// 与 `Conversation.settings` 三字段同形，逐字段投影（不改写/不造统计）。
+    fn from(settings: GroupSettings) -> Self {
+        Self {
+            user_invite_policy: settings.user_invite_policy,
+            agent_invite_enabled: settings.agent_invite_enabled,
+            max_members: settings.max_members,
+        }
+    }
+}
+
+impl From<FfiGroupSettingsPatch> for GroupSettingsPatch {
+    /// FFI patch → core net patch：None 保持 None（序列化时省略），不修改/补默认。
+    fn from(patch: FfiGroupSettingsPatch) -> Self {
+        Self {
+            user_invite_policy: patch.user_invite_policy,
+            agent_invite_enabled: patch.agent_invite_enabled,
+        }
     }
 }
 
@@ -447,6 +506,63 @@ impl From<BackfillOutcome> for FfiBackfillResult {
 }
 
 // ---------------------------------------------------------------------------
+// 同步窗口 / warm-start（task-4；FFI interface 12）
+// ---------------------------------------------------------------------------
+
+impl From<WindowStateRow> for FfiPendingWarm {
+    /// `pendingWarmStarts` 的行投影。调用方只传 state=warm_pending 的行；
+    /// `remote_has_more` 的 -1 哨兵 → None，0/1 → Some(false/true)。
+    fn from(row: WindowStateRow) -> Self {
+        Self {
+            conversation_id: row.conversation_id,
+            target_seq: row.target_seq,
+            generation: row.generation,
+            server_retained_from_seq: (row.server_retained_from_seq > 0)
+                .then_some(row.server_retained_from_seq),
+            remote_has_more: match row.remote_has_more {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+impl From<WarmStartOutcome> for FfiWarmStartOutcome {
+    /// 1:1 投影；`stale=true` 时 core 返回的 0/None 占位保持原样（不得当成新水位）。
+    fn from(outcome: WarmStartOutcome) -> Self {
+        Self {
+            conversation_id: outcome.conversation_id,
+            fetched: outcome.fetched,
+            applied: outcome.applied,
+            head_seq: outcome.head_seq,
+            last_seq: outcome.last_seq,
+            recv_seq: outcome.recv_seq,
+            synced_seq: outcome.synced_seq,
+            local_floor_seq: outcome.local_floor_seq,
+            stale: outcome.stale,
+        }
+    }
+}
+
+impl From<OlderHistoryOutcome> for FfiOlderHistoryOutcome {
+    /// 1:1 投影；`server_has_more`/`retained_from_seq` 是远端真值，不写回本地 MessagePage。
+    fn from(outcome: OlderHistoryOutcome) -> Self {
+        Self {
+            conversation_id: outcome.conversation_id,
+            fetched: outcome.fetched,
+            applied: outcome.applied,
+            head_seq: outcome.head_seq,
+            tail_seq: outcome.tail_seq,
+            local_floor_seq: outcome.local_floor_seq,
+            server_has_more: outcome.server_has_more,
+            retained_from_seq: outcome.retained_from_seq,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 事件 v2（ffi-contract §4.4.1）
 // ---------------------------------------------------------------------------
 
@@ -472,6 +588,15 @@ impl From<Event> for FfiEvent {
             },
             Event::ConversationsChanged { count } => Self::ConversationsChanged {
                 count: count_i64(count),
+            },
+            Event::ConversationPreferenceChanged {
+                conversation_id,
+                pinned_at,
+                muted,
+            } => Self::ConversationPreferenceChanged {
+                conversation_id,
+                pinned_at,
+                muted,
             },
             Event::MessageAppended { message, replay } => Self::MessageAppended {
                 message: FfiMessage::from(*message),
@@ -607,5 +732,54 @@ pub fn abi_info(interface_version: u32) -> FfiAbiInfo {
         core_version: crate::VERSION.to_owned(),
         protocol_version: crate::protocol::PROTOCOL_VERSION,
         interface_version,
+    }
+}
+
+fn ffi_sender_from(sender: Sender) -> FfiMessageSender {
+    FfiMessageSender {
+        kind: sender.kind.as_str().to_owned(),
+        id: sender.id,
+        name: sender.name,
+    }
+}
+
+impl From<ContextMessage> for FfiContextMessage {
+    fn from(message: ContextMessage) -> Self {
+        Self {
+            message_id: message.message_id,
+            conversation_id: message.conversation_id,
+            seq: message.seq,
+            at_ms: message.at_ms,
+            sender: ffi_sender_from(message.sender),
+            text: message.text,
+            attachments: message
+                .attachments
+                .into_iter()
+                .map(FfiAttachmentInfo::from)
+                .collect(),
+            mentions: message
+                .mentions
+                .into_iter()
+                .map(FfiMemberRef::from)
+                .collect(),
+            is_mine: message.is_mine,
+            reply_to_id: message.reply_to_id,
+            reply_to_seq: message.reply_to_seq,
+        }
+    }
+}
+
+impl From<MessageContextWindow> for FfiMessageContextWindow {
+    fn from(window: MessageContextWindow) -> Self {
+        Self {
+            messages: window
+                .messages
+                .into_iter()
+                .map(FfiContextMessage::from)
+                .collect(),
+            target_found: window.target_found,
+            after_loaded: window.after_loaded,
+            after_error_code: window.after_error_code,
+        }
     }
 }

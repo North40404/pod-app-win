@@ -145,6 +145,24 @@ fn info_line(ui: &mut egui::Ui, theme: &ThemeTokens, label: &str, value: &str) {
     });
 }
 
+/// Pod系统详情 header frame（task-32）：与普通 chat 顶栏/消息区同底色，无独立灰底、无圆角。
+/// 只保留原内边距（space_m, space_xs）；Panel::top 的 exact_size(bar_top_height) 不变，
+/// 因而顶部线与会话列表头/chat header 对齐（同一 shell 几何）。
+fn pod_system_header_frame(theme: &ThemeTokens) -> egui::Frame {
+    let sizes = theme.sizes;
+    egui::Frame::new()
+        .fill(theme.colors.bg)
+        .inner_margin(theme.margin(sizes.space_m, sizes.space_xs))
+}
+
+/// Pod系统只读 footer frame（task-32）：同 colors.bg、去掉大圆角；保留原内边距与只读文案。
+fn pod_system_footer_frame(theme: &ThemeTokens) -> egui::Frame {
+    let sizes = theme.sizes;
+    egui::Frame::new()
+        .fill(theme.colors.bg)
+        .inner_margin(theme.margin(sizes.space_s, sizes.space_s))
+}
+
 /// 「Pod系统」只读会话详情：头像 + 蓝色标题 + 通知卡片（待批准可操作；无输入框）。
 ///
 /// 调用方：`ui::chat::detail` 在选中会话 `kind == ConversationKind::PodSystem` 时调用；
@@ -163,11 +181,7 @@ pub fn detail(ui: &mut egui::Ui, app: &mut PodApp) {
 
     egui::Panel::top("pod_system_header")
         .exact_size(sizes.bar_top_height)
-        .frame(
-            egui::Frame::new()
-                .fill(colors.panel)
-                .inner_margin(theme.margin(sizes.space_m, sizes.space_xs)),
-        )
+        .frame(pod_system_header_frame(&theme))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 paint_avatar(ui, &theme, avatar.as_ref(), 26.0);
@@ -189,7 +203,15 @@ pub fn detail(ui: &mut egui::Ui, app: &mut PodApp) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let _ = crate::ui::menu_button::more_button(ui, &theme, |ui| {
                         let item = ui
-                            .add_enabled(clearable_count > 0, egui::Button::new("清空记录"))
+                            .add_enabled(
+                                clearable_count > 0,
+                                buttons::button(
+                                    &theme,
+                                    ButtonKind::Danger,
+                                    ButtonSize::Compact,
+                                    "清空记录",
+                                ),
+                            )
                             .on_hover_text("清除本机历史中的已处理/已过期记录；不影响待批准请求");
                         if item.clicked() {
                             action = Some(PodSystemAction::ClearHistory);
@@ -201,12 +223,7 @@ pub fn detail(ui: &mut egui::Ui, app: &mut PodApp) {
         });
 
     egui::Panel::bottom("pod_system_readonly_footer")
-        .frame(
-            egui::Frame::new()
-                .fill(colors.panel)
-                .corner_radius(sizes.radius_l as u8)
-                .inner_margin(theme.margin(sizes.space_s, sizes.space_s)),
-        )
+        .frame(pod_system_footer_frame(&theme))
         .show(ui, |ui| {
             ui.label(
                 RichText::new("「Pod系统」为本地合成只读通知，不可回复")
@@ -882,5 +899,109 @@ mod tests {
         );
         // 四角透明（asset 已做圆角；绘制为不透明图，不需要额外裁剪/着色）。
         assert_eq!(image.rgba[3], 0, "左上角应透明");
+    }
+    /// task-32：Pod系统 detail header/footer 用与 chat 消息区相同的 colors.bg，footer 无圆角。
+    #[test]
+    fn pod_system_detail_frames_match_chat_surface_without_grey_rounded_block() {
+        let theme = ThemeTokens::dark();
+        let header = pod_system_header_frame(&theme);
+        let footer = pod_system_footer_frame(&theme);
+        for frame in [&header, &footer] {
+            assert_eq!(frame.fill, theme.colors.bg, "与 message list 同底 bg");
+            assert_ne!(frame.fill, theme.colors.panel, "不得保留独立灰底 panel");
+            assert_eq!(
+                frame.corner_radius,
+                egui::CornerRadius::ZERO,
+                "header/footer 均不得有灰底块圆角"
+            );
+        }
+        // 必要内边距保持原 token（原来 header/ footer 的 inner_margin）。
+        assert_eq!(
+            header.inner_margin,
+            theme.margin(theme.sizes.space_m, theme.sizes.space_xs)
+        );
+        assert_eq!(
+            footer.inner_margin,
+            theme.margin(theme.sizes.space_s, theme.sizes.space_s)
+        );
+        // 顶栏与普通 chat header 已收敛为同一 surface 口径（chat 的 header 对齐已有测试）。
+        let chat_header = crate::ui::chat::chat_header_frame(&theme);
+        assert_eq!(header.fill, chat_header.fill);
+        assert_eq!(header.corner_radius, chat_header.corner_radius);
+        assert_eq!(header.inner_margin, chat_header.inner_margin);
+    }
+
+    fn central_probe_header_line_y(theme: &ThemeTokens, pod_system_header: bool) -> f32 {
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1024.0, 768.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                // 与 app/shell 同款 topbar + CentralPanel inner margin(space_l) + 顶栏 exact_size。
+                egui::Panel::top("task32_probe_topbar")
+                    .exact_size(theme.sizes.bar_top_height)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme.colors.panel)
+                            .inner_margin(egui::Margin::symmetric(theme.sizes.space_m as i8, 0)),
+                    )
+                    .show(ui, |ui| {
+                        ui.label("top bar probe");
+                    });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme.colors.bg)
+                            .inner_margin(egui::Margin::same(theme.sizes.space_l as i8)),
+                    )
+                    .show(ui, |ui| {
+                        let frame = if pod_system_header {
+                            pod_system_header_frame(theme)
+                        } else {
+                            crate::ui::chat::chat_header_frame(theme)
+                        };
+                        let _ = egui::Panel::top("task32_probe_chat_header")
+                            .exact_size(theme.sizes.bar_top_height)
+                            .frame(frame)
+                            .show(ui, |ui| {
+                                ui.label("header probe");
+                            });
+                    });
+            },
+        );
+        let ys: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        ys.into_iter()
+            .max_by(f32::total_cmp)
+            .expect("中央顶栏底部分隔线 hline")
+    }
+
+    /// task-32：Pod系统顶部线必须仍与普通 chat header（从而与会话列表头，既有对齐测试）同 y。
+    #[test]
+    fn pod_system_header_line_aligns_with_chat_header_line() {
+        let theme = ThemeTokens::dark();
+        let chat_y = central_probe_header_line_y(&theme, false);
+        let pod_y = central_probe_header_line_y(&theme, true);
+        assert!(
+            (pod_y - chat_y).abs() < 0.01,
+            "Pod系统 header 底线 y 必须与 chat header 相同：pod={pod_y} chat={chat_y}"
+        );
     }
 }

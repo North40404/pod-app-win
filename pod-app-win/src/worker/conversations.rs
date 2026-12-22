@@ -112,7 +112,8 @@ impl Worker {
         self.run_sync(false);
     }
 
-    /// 查本地会话列表并推快照给 UI（含协议 id/last_seq）。
+    /// H4：查本地会话列表并推快照给 UI（顺序=core `conversations::list` 唯一 owner，含 pinned 排序；
+    /// snapshot.view.pinned_at 由 view 投影携带；worker 不重排、不增删顺序）。
     pub(super) fn send_conversations_snapshot(&self) {
         let Some(core) = self.core.as_ref() else {
             return;
@@ -130,10 +131,53 @@ impl Worker {
                 view_id: view::view_id(&row.conversation_id),
                 protocol_id: row.conversation_id.clone(),
                 last_seq: row.last_seq,
+                raw_title: row.title.clone(),
+                muted: row.muted,
+                is_group: row.conversation_type
+                    == pod_core::protocol::types::ConversationType::Group,
                 view: view::conversation(row),
             })
             .collect();
         self.emit(WorkerEvent::Conversations(snapshots));
+        self.send_contact_groups_snapshot();
+    }
+
+    /// 联系人页「群聊」栏快照：所有活跃 group（`ConversationType::Group`），**含本机隐藏**。
+    ///
+    /// 来源仍只有 `Core::conversations(true, MAX_QUERY_LIMIT)` + `view::conversation`（成员/设置
+    /// 单一来源）。已解散的本地历史行也是 hidden，不能仅凭 hidden 区分：优先按最近一次完整
+    /// `/conversations` 响应里的活跃 group id 过滤；本进程解散/创建会即时增删该集合。
+    pub(super) fn send_contact_groups_snapshot(&self) {
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
+        let rows = match core.conversations(true, pod_core::runtime::MAX_QUERY_LIMIT) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.emit(WorkerEvent::Notice(format!("读取本地群聊失败：{error}")));
+                return;
+            }
+        };
+        let active = self.active_group_ids.as_ref();
+        let snapshots = rows
+            .iter()
+            .filter(|row| {
+                row.conversation_type == pod_core::protocol::types::ConversationType::Group
+            })
+            .filter(|row| active.is_none_or(|ids| ids.contains(&row.conversation_id)))
+            .map(|row| ContactGroupSnapshot {
+                view_id: view::view_id(&row.conversation_id),
+                protocol_id: row.conversation_id.clone(),
+                hidden: row.is_hidden(),
+                view: view::conversation(row),
+            })
+            .collect();
+        self.emit(WorkerEvent::ContactGroups(snapshots));
+    }
+
+    /// 本轮登录/核心重开时清掉活跃 group 过滤（下一次完整响应会重建）。
+    pub(super) fn reset_group_contact_state(&mut self) {
+        self.active_group_ids = None;
     }
 
     /// 已读：本地推进（`Command::MarkRead`）+ 在线时上报服务端。
@@ -381,5 +425,86 @@ impl Worker {
             agent_id: agent_id.to_owned(),
             result,
         });
+    }
+
+    /// 从联系人页群聊行打开（含恢复隐藏）：`unhide_conversation`（本地写）→ 先推既有会话快照
+    /// → 再发 [`WorkerEvent::GroupConversation`]。UI 收到时 `conversations` 已含该群。
+    pub(super) fn handle_open_group_conversation(&mut self, protocol_id: &str) {
+        if self.core.is_none() || !self.logged_in {
+            self.emit(WorkerEvent::GroupConversation {
+                protocol_id: protocol_id.to_owned(),
+                result: Err("未登录：无法打开群聊".to_owned()),
+            });
+            return;
+        }
+        let outcome = {
+            let Some(core) = self.core.as_mut() else {
+                return;
+            };
+            core.unhide_conversation(protocol_id)
+        };
+        let result = match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("打开群聊失败：{error}")),
+        };
+        if result.is_ok() {
+            if let Some(ids) = self.active_group_ids.as_mut() {
+                ids.insert(protocol_id.to_owned());
+            }
+            self.send_conversations_snapshot();
+        }
+        self.emit(WorkerEvent::GroupConversation {
+            protocol_id: protocol_id.to_owned(),
+            result,
+        });
+    }
+}
+
+impl Worker {
+    /// H5：设置/取消置顶（仅本地 core setter；成功后由 core 事件 pref→ConversationsChanged
+    /// 驱动菜单/列表/全快照，host 不乐观改字段、不本地排序）。
+    pub(super) fn handle_set_conversation_pinned(
+        &mut self,
+        _view_id: ConversationId,
+        protocol_id: String,
+        pinned: bool,
+        at_ms: i64,
+    ) {
+        let outcome = match self.core.as_mut() {
+            Some(core) => core.set_conversation_pinned(&protocol_id, pinned, at_ms),
+            None => {
+                self.emit(WorkerEvent::Notice(
+                    "设置置顶失败：本地内核不可用".to_owned(),
+                ));
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => self.pump_core_events(),
+            Err(error) => self.emit(WorkerEvent::Notice(format!("设置置顶失败：{error}"))),
+        }
+    }
+
+    /// H5：设置/取消免打扰（仅本地 core setter；H2 gate 从 CoreMeta.muted 读新值；
+    /// Windows 按 Q-ENH-01 不 cancel 已显示 toast，只保证后续消息不 Show）。
+    pub(super) fn handle_set_conversation_muted(
+        &mut self,
+        _view_id: ConversationId,
+        protocol_id: String,
+        muted: bool,
+    ) {
+        let outcome = match self.core.as_mut() {
+            Some(core) => core.set_conversation_muted(&protocol_id, muted),
+            None => {
+                self.emit(WorkerEvent::Notice(
+                    "设置免打扰失败：本地内核不可用".to_owned(),
+                ));
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => self.pump_core_events(),
+            Err(error) => self.emit(WorkerEvent::Notice(format!("设置免打扰失败：{error}"))),
+        }
     }
 }

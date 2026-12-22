@@ -46,6 +46,7 @@ mod schema;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod window_state;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -63,12 +64,26 @@ pub use model::{
     MessageRow, MessageState, OptimisticMessage, OutboxInput, OutboxRecord, OutboxState,
     PendingMessage, Settlement, SyncPhase, SyncState, sender, sender_is_me,
 };
+pub use window_state::{
+    WINDOW_CLEARED, WINDOW_UNINITIALIZED, WINDOW_WARM_PENDING, WINDOW_WINDOWED, WindowStateRow,
+};
 
 /// 账号库文件名（core/02 §2.1：`accounts/<hash>/profile.db`）。
 pub const DB_FILE_NAME: &str = crate::config::DB_FILE_NAME;
 
 /// 本客户端支持的本地 schema 版本（`PRAGMA user_version`）。
 pub const SCHEMA_VERSION: u32 = schema::LATEST_SCHEMA_VERSION;
+
+/// 一次成功 warm-start 的原子提交结果（core 用来更新内存 cursors/index）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmStartCommit {
+    pub applied: u32,
+    pub head_seq: Option<i64>,
+    pub recv_seq: i64,
+    pub synced_seq: i64,
+    pub local_floor_seq: i64,
+    pub last_seq: i64,
+}
 
 /// 当前 Unix 毫秒时间戳（仅供本地行时间戳；业务时间一律由调用方传入）。
 #[must_use]
@@ -265,12 +280,36 @@ impl LocalDb {
         self.write(|conn| conversations::upsert(conn, input))
     }
 
+    /// I-03：同一事务内 upsert 会话并在“首次插入且 last_seq>0”时 seed warm_pending。
+    /// 返回是否新建；fresh 判定不依赖调用方 list 截断。
+    pub fn upsert_conversation_seed_window(
+        &mut self,
+        input: &ConversationUpsert,
+    ) -> Result<bool, DbError> {
+        let now = now_ms();
+        self.write(|conn| {
+            let existed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ?1)",
+                params![input.conversation_id],
+                |row| row.get(0),
+            )?;
+            conversations::upsert(conn, input)?;
+            if !existed && input.last_seq > 0 {
+                window_state::mark_warm_pending(conn, &input.conversation_id, input.last_seq, now)?;
+            }
+            Ok(!existed)
+        })
+    }
+
     /// 读取单个会话。
     pub fn get_conversation(&self, conversation_id: &str) -> Result<Option<Conversation>, DbError> {
         self.read(|conn| conversations::get(conn, conversation_id))
     }
 
-    /// 会话列表（`include_hidden` 为真时含软隐藏会话）。
+    /// 会话列表（`include_hidden` 为真时含软隐藏会话；唯一排序 owner）。
+    ///
+    /// 顺序：hidden_at ASC（NULL 可见在前）→ pinned 组在前（pinned_at 非 NULL）→
+    /// pinned_at DESC → last_message_at DESC → conversation_id ASC；pinned 不越过 hidden 分区。
     pub fn list_conversations(
         &self,
         include_hidden: bool,
@@ -307,6 +346,65 @@ impl LocalDb {
         self.write(|conn| conversations::set_muted(conn, conversation_id, muted))
     }
 
+    /// 置顶/取消置顶（仅本地；同一 write 事务内读当前/最大 → 决定 → UPDATE）。
+    ///
+    /// 返回更新后的 `pinned_at`（幂等已置顶保持原 token；nil 表示未置顶）。
+    /// 新 pin 的 token 在包含 hidden 行的全局最大值之后，保证严格最前。
+    pub fn set_conversation_pinned(
+        &mut self,
+        conversation_id: &str,
+        pinned: bool,
+        at_ms: i64,
+    ) -> Result<Option<i64>, DbError> {
+        self.write(|conn| {
+            let Some(current) = conversations::get(conn, conversation_id)? else {
+                return Err(DbError::NotFound {
+                    entity: "conversations",
+                });
+            };
+            if pinned {
+                if current.pinned_at.is_some() {
+                    return Ok(current.pinned_at);
+                }
+                let max = conversations::max_pinned_at(conn)?;
+                let next = match max {
+                    Some(max) => at_ms.max(0).max(max.saturating_add(1)),
+                    None => at_ms.max(0),
+                };
+                conversations::set_pinned(conn, conversation_id, Some(next))?;
+                Ok(Some(next))
+            } else {
+                if current.pinned_at.is_none() {
+                    return Ok(None);
+                }
+                conversations::set_pinned(conn, conversation_id, None)?;
+                Ok(None)
+            }
+        })
+    }
+
+    /// group 设置 PATCH 只返回 settings（无完整 Conversation）时，独立写本地 settings_json。
+    /// 不触碰成员/标题/游标/窗口等其他列；不存在该会话 -> NotFound。
+    pub fn set_conversation_settings(
+        &mut self,
+        conversation_id: &str,
+        settings: &serde_json::Value,
+    ) -> Result<(), DbError> {
+        let settings_json = model::encode_json(settings, "conversations.settings_json")?;
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE conversations SET settings_json = ?2 WHERE conversation_id = ?1",
+                params![conversation_id, settings_json],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound {
+                    entity: "conversations",
+                });
+            }
+            Ok(())
+        })
+    }
+
     /// 用服务端 `unread` 覆盖本地派生缓存（服务端唯一权威，草案 §4.6）。
     pub fn set_conversation_unread(
         &mut self,
@@ -340,6 +438,85 @@ impl LocalDb {
     /// 读取本设备游标（无行返回 `None`）。
     pub fn cursor(&self, conversation_id: &str) -> Result<Option<Cursor>, DbError> {
         self.read(|conn| conversations::cursor(conn, conversation_id))
+    }
+
+    /// 窗口状态（无行 = 旧/未初始化，legacy 路径）。
+    pub fn window_state(&self, conversation_id: &str) -> Result<Option<WindowStateRow>, DbError> {
+        self.read(|conn| window_state::get(conn, conversation_id))
+    }
+
+    /// 待 warm-start 的会话（state=1，core 内唯一 scheduler 读取源）。
+    pub fn pending_warm_starts(&self) -> Result<Vec<WindowStateRow>, DbError> {
+        self.read(window_state::list_warm_pending)
+    }
+
+    /// 进入 warm_pending：只写状态/目标/generation，不改 R/S/F。
+    pub fn mark_window_warm_pending(
+        &mut self,
+        conversation_id: &str,
+        target: i64,
+        now_ms: i64,
+    ) -> Result<WindowStateRow, DbError> {
+        self.write(|conn| window_state::mark_warm_pending(conn, conversation_id, target, now_ms))
+    }
+
+    /// 解散群：定向清该会话 pending/remote（复用 cleared 状态；不动消息/水位）。
+    pub fn mark_window_cleared(
+        &mut self,
+        conversation_id: &str,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        self.write(|conn| window_state::mark_cleared(conn, conversation_id, now_ms))
+    }
+
+    /// 消费 MessagePage 的 remote 边界；不触碰 local_floor_seq/消息。
+    pub fn note_server_retention(
+        &mut self,
+        conversation_id: &str,
+        retained_from_seq: i64,
+        has_more_older: Option<bool>,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        self.write(|conn| {
+            window_state::note_server_retention(
+                conn,
+                conversation_id,
+                retained_from_seq,
+                has_more_older,
+                now_ms,
+            )
+        })
+    }
+
+    /// 清空 remote 缓存（仅 remote；clear 会经 clear_messages 处理本地）。
+    pub fn clear_window_remote(&mut self, now_ms: i64) -> Result<(), DbError> {
+        self.write(|conn| window_state::clear_remote_all(conn, now_ms))
+    }
+
+    /// 成功的按需早页/窗口回源后，可在连续证据下把 local_floor_seq 下调（不是 MAX）。
+    pub fn set_local_floor_seq_lower(
+        &mut self,
+        conversation_id: &str,
+        local_floor_seq: i64,
+    ) -> Result<(), DbError> {
+        if local_floor_seq < 0 {
+            return Err(DbError::InvalidInput {
+                field: "conversations.local_floor_seq",
+                reason: "不能为负",
+            });
+        }
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE conversations SET local_floor_seq = MIN(local_floor_seq, ?2) WHERE conversation_id = ?1",
+                params![conversation_id, local_floor_seq],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound {
+                    entity: "conversations",
+                });
+            }
+            Ok(())
+        })
     }
 
     /// 本地缺口对账（D-BF10）：返回 `until_seq > after_seq` 的会话缺口列表（只读、无网络）。
@@ -438,6 +615,92 @@ impl LocalDb {
         })
     }
 
+    /// task-4：warm-start 成功一次性提交（同一 DB 事务）：按实际 head h 删旧行 <h（空页删全部 seq>0）、
+    /// 写窗口消息、R=S=max(R,U)、F=h-1 或 U，window_state=windowed；不改变 read_seq，恢复旧 unread，
+    /// 并（若有）消费 retainedFromSeq 进 remote 状态。generation 不符则返回 Invariant，stale 响应不得写入。
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_warm_start(
+        &mut self,
+        conversation_id: &str,
+        expected_generation: i64,
+        messages_to_apply: &[Message],
+        head_seq: Option<i64>,
+        retained_from_seq: Option<i64>,
+        remote_has_more: bool,
+        me_account_id: &str,
+        now_ms: i64,
+    ) -> Result<WarmStartCommit, DbError> {
+        self.write(|conn| {
+            let state = window_state::get(conn, conversation_id)?
+                .ok_or_else(|| DbError::Invariant(format!("warm_state missing: {conversation_id}")))?;
+            if state.state != WINDOW_WARM_PENDING || state.generation != expected_generation {
+                return Err(DbError::Invariant("warm_start generation stale".to_owned()));
+            }
+            let old_unread: i64 = conn.query_row(
+                "SELECT unread_count FROM conversations WHERE conversation_id = ?1",
+                params![conversation_id], |row| row.get(0),
+            )?;
+            if let Some(head) = head_seq {
+                conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND seq > 0 AND seq < ?2",
+                    params![conversation_id, head],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND seq > 0",
+                    params![conversation_id],
+                )?;
+            }
+            let mut applied: u32 = 0;
+            for message in messages_to_apply {
+                let is_mine = sender_is_me(&message.sender, me_account_id);
+                let input = MessageInsert::from_protocol(message, is_mine, now_ms);
+                messages::insert(conn, &input)?;
+                applied = applied.saturating_add(1);
+            }
+            let current_last: i64 = conn.query_row(
+                "SELECT last_seq FROM conversations WHERE conversation_id = ?1",
+                params![conversation_id], |row| row.get(0),
+            )?;
+            let max_msg: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ?1 AND seq > 0",
+                params![conversation_id], |row| row.get(0),
+            )?;
+            let u = current_last.max(max_msg);
+            let current_recv: i64 = conversations::cursor(conn, conversation_id)?.map_or(0, |c| c.recv_seq);
+            let new_recv = current_recv.max(u);
+            let new_floor = head_seq.map_or(u, |head| (head - 1).max(0));
+            conn.execute(
+                "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, synced_seq, updated_at) \
+                 VALUES (?1, 0, 0, 0, ?2, ?2, ?3) \
+                 ON CONFLICT(conversation_id) DO UPDATE SET \
+                     recv_seq = MAX(recv_seq, excluded.recv_seq), \
+                     synced_seq = MAX(synced_seq, excluded.synced_seq), \
+                     updated_at = excluded.updated_at",
+                params![conversation_id, new_recv, now_ms],
+            )?;
+            conn.execute(
+                "UPDATE conversations SET local_floor_seq = ?2, unread_count = ?3 WHERE conversation_id = ?1",
+                params![conversation_id, new_floor, old_unread],
+            )?;
+            let retained = retained_from_seq.unwrap_or(0);
+            conn.execute(
+                "UPDATE window_state SET state = 2, target_seq = 0, \
+                     server_retained_from_seq = CASE WHEN ?2 > 0 THEN MAX(server_retained_from_seq, ?2) ELSE server_retained_from_seq END, \
+                     remote_has_more = ?3, updated_at = ?4 WHERE conversation_id = ?1",
+                params![conversation_id, retained, if remote_has_more { 1_i64 } else { 0_i64 }, now_ms],
+            )?;
+            Ok(WarmStartCommit {
+                applied,
+                head_seq,
+                recv_seq: new_recv,
+                synced_seq: new_recv,
+                local_floor_seq: new_floor,
+                last_seq: u,
+            })
+        })
+    }
+
     /// 读取单条消息（本地行 id）。
     pub fn get_message(&self, row_id: i64) -> Result<Option<MessageRow>, DbError> {
         self.read(|conn| messages::get(conn, row_id))
@@ -480,6 +743,16 @@ impl LocalDb {
                 message,
             })
         })
+    }
+
+    /// 发送响应附件快照覆盖本地乐观行（服务端回填 name/size/mime 为准）。
+    pub fn update_message_attachments(
+        &mut self,
+        row_id: i64,
+        conversation_id: &str,
+        attachments: &[crate::protocol::types::MessageAttachment],
+    ) -> Result<MessageRow, DbError> {
+        self.write(|conn| messages::update_attachments(conn, row_id, conversation_id, attachments))
     }
 
     /// 结算乐观行（发送成功响应）：本地行 id 不变（I1），outbox 置 `done`。
@@ -724,12 +997,8 @@ impl LocalDb {
     pub fn reset_messages_for_full_resync(&mut self) -> Result<usize, DbError> {
         self.write(|conn| {
             let deleted = conn.execute("DELETE FROM messages", [])?;
-            conn.execute("UPDATE cursors SET recv_seq = 0", [])?;
-            conn.execute(
-                "UPDATE conversations SET unread_count = 0, last_preview = NULL, \
-                     last_message_at = 0",
-                [],
-            )?;
+            // C-05：full resync 不得静默清 unread/last_preview；readSeq/reported/peer 保留。
+            // recv/synced/local_floor 也保持旧值（C-03：pre-state 统一，成功 warm-start 后才提交）。
             settings::reset_rev_for_full_resync(conn)?;
             Ok(deleted)
         })

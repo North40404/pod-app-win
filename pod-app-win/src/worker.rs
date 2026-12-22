@@ -122,20 +122,21 @@
 //!   到点轮询；UI 线程永远只发命令/收事件，保持可响应、可取消；
 //! - `requestToken` 只在 core 内存（不落盘/不进事件/不写日志）；事件只带 `requestId`/`fingerprint`。
 //!
-//! # 消息缺口补拉（Backfill · 契约 10-Backfill §2 D-BF4/5/8、§6）
+//! # H1 同步维护（Backfill + warm-start 调度）
 //!
-//! `pump_core_events` 收到 `Event::BackfillNeeded(request)` 时不再只弹提示：先在事件循环里
-//! **收集**，循环结束后统一走 [`Worker::process_backfill_requests`]（[`mod@backfill`]）：
-//! 逐缺口调用 `Core::backfill_conversation(conv, after_seq, until_seq, limit=100)`；
-//! `complete=false` 以 `(last_seq, until_seq)` 续调 ≤10 轮；可重试错误（Transport/5xx/429/
-//! 单次超时）最多 3 次尝试（500ms/1s 退避）；401/AuthRequired 交既有认证失效路径（core 已
-//! `note_net_error` → `Event::AuthRequired` 入队，下一轮 pump 走 `on_auth_required`，不重复
-//! Notice）；404/最终失败 `WorkerEvent::Notice`；**成功静默**（补回消息由**下一轮** pump 的既有
-//! `MessageAppended/Updated` 进入 UI 转发/会话快照——本模块不递归 pump）。
-//! 全部在 worker 线程（`run_op`），UI 线程不参与、不阻塞；`BackfillNeeded` 事件本身语义不变。
+//! 自 2026-12-22 task-82 起，backfill 队列/合并/续轮/重试退避、warm 候选/优先级/anti-starvation/
+//! NotReady timer/terminal/stale、单 lane、online gate、wake_at 与 epoch 全部在 core
+//! `SyncMaintenanceScheduler`（`worker/sync_maintenance.rs` 只做薄适配）。
+//! `pump_core_events` 收到 `Event::BackfillNeeded(request)` 只 `enqueue_backfill` 给 scheduler；
+//! `process_sync_maintenance` 按 next action 调 `Core::backfill_conversation`（limit=100）/
+//! `Core::warm_start_conversation`，带 report 时刻 `now_ms` 报告并把 effects → Notice/log/reload。
+//! 成功静默（补回消息由**下一轮** pump 转发）；`complete=false` 持续 round、≤10 轮/≤3 attempt；
+//! NotReady 静默 deferred、warm terminal 只日志、Explicit/Backfill 失败 Notice 一次；401 交既有
+//! 认证失效路径。全部在 worker 线程（`run_op`），UI 线程不参与、不阻塞。
 //!
 //! 安全：日志不含 seed/token；密钥明文只在内存/DPAPI 加解密边界内短暂存在。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -154,12 +155,13 @@ use pod_core::net::{
     ApiClient, DeviceInfo, DeviceRequestStatus, HttpTransport, InfoResponse, ReqwestTransport,
 };
 use pod_core::protocol::errors::codes;
-use pod_core::protocol::types::{MemberRef, MessageAttachment};
+use pod_core::protocol::types::MemberRef;
 use pod_core::runtime::core::SendAttempt;
 use pod_core::runtime::{
     AgentSummary, AuthOutcome, Command, Core, CoreIdentity, Event, LoginOutcome, SessionState,
+    SyncMaintenanceScheduler,
 };
-use pod_core::sync::{BackfillRequest, SyncPhase};
+use pod_core::sync::SyncPhase;
 
 use crate::app::{LOCAL_ACCOUNT_ID, LOCAL_DEVICE_ID};
 use crate::demo::{Conversation, ConversationId};
@@ -176,18 +178,22 @@ use crate::view;
 mod agents;
 mod attachments;
 mod auth;
-mod backfill;
 mod conversations;
 mod downloads;
 mod enrollment;
+mod groups;
 mod messages;
 mod moments;
 mod net_jobs;
+mod profile;
+mod sync_maintenance;
 mod trust;
+mod uploads;
 
 use self::downloads::{DownloadPurpose, Downloads};
 use self::enrollment::EnrollmentProgress;
 use self::net_jobs::{NetJobOutcome, SendJobKind};
+use pod_core::runtime::SubscribeOrigin;
 
 #[cfg(test)]
 mod tests;
@@ -433,7 +439,7 @@ impl AutoLoginRequest {
     /// 还原为会话记录（供 [`plan_auto_login`] 复用同一套完备性校验）。
     #[must_use]
     pub fn session(&self) -> SessionRecord {
-        SessionRecord::from_fields(&self.account_id, &self.device_id, &self.server_url, "")
+        SessionRecord::from_fields(&self.account_id, &self.device_id, &self.server_url, "", "")
     }
 }
 
@@ -486,6 +492,60 @@ pub enum UiCommand {
         /// 每页条数（≤ `MAX_QUERY_LIMIT` 200）。
         limit: u32,
     },
+    /// 本地 `messages_before` 已无更早后，用户上滑触发的**显式远端**更早一页
+    /// （`Core::load_older_messages`；不自动、不经过 `messages_before` 联网）。
+    LoadOlderMessages {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// 分页锚点：仅取 `seq < before_seq` 的服务端一页。
+        before_seq: i64,
+        /// 每页条数（≤ `MAX_QUERY_LIMIT` 200）。
+        limit: u32,
+    },
+    /// 群聊一期：发起群聊（`POST /groups`；群名 + 可选的自有 agent ids）。
+    CreateGroup {
+        /// 群名（UI 只 trim，最终服务端校验）。
+        name: String,
+        /// 选中的自有 agent id（UI 已去重；服务端仍权威校验归属/上限/开关）。
+        agent_ids: Vec<String>,
+    },
+    /// 群聊一期：owner 改群名（`PATCH /groups/{gid}`）。
+    RenameGroup {
+        /// 协议群聊 id。
+        group_id: String,
+        /// 新群名。
+        name: String,
+    },
+    /// 群聊一期：owner 改群设置（`PATCH /groups/{gid}/settings`，只上送显式 patch）。
+    UpdateGroupSettings {
+        /// 协议群聊 id。
+        group_id: String,
+        /// 只含要改的设置字段。
+        patch: pod_core::net::GroupSettingsPatch,
+    },
+    /// 群聊一期：owner 邀请自己的 agent 入群（`POST /groups/{gid}/members`）。
+    AddGroupAgent {
+        /// 协议群聊 id。
+        group_id: String,
+        /// 自有 agent id。
+        agent_id: String,
+    },
+    /// 群聊一期：owner 移除群成员（一期只移除 agent；`DELETE /groups/{gid}/members/agent/{id}`）。
+    RemoveGroupMember {
+        /// 协议群聊 id。
+        group_id: String,
+        /// `agent` / `account`（core 原样走路径参数；一期仅 `agent`）。
+        member_kind: String,
+        /// 被移除成员 id。
+        member_id: String,
+    },
+    /// 群聊一期：owner 解散群聊（`POST /groups/{gid}/dissolve`，不可恢复）。
+    DissolveGroup {
+        /// 协议群聊 id。
+        group_id: String,
+    },
     /// 发送文本（乐观落库 → 后台结算）。
     Send {
         /// 视图 id。
@@ -498,6 +558,28 @@ pub enum UiCommand {
         client_msg_id: String,
         /// 本地时钟（毫秒）。
         at_ms: i64,
+        /// H5 引用目标（可选 messageId；空/None 为普通发送；core 校验/写 reply_to_seq）。
+        reply_to_message_id: Option<String>,
+    },
+    /// 发送带 Ready 附件的文本（仅聊天附件；`upload_ids` 按选择顺序引用 worker 待发项）。
+    ///
+    /// worker 重新核对各项仍 Ready/未过期后，从上传 200 快照生成 MessageAttachment 并走
+    /// `Core::prepare_send_with_attachments`；发送成功前不删除待发项。
+    SendWithAttachments {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// 正文（可为空，但附件不得为空）。
+        text: String,
+        /// 客户端幂等键。
+        client_msg_id: String,
+        /// 本地时钟（毫秒）。
+        at_ms: i64,
+        /// Ready 待发项 upload id（按选择顺序）。
+        upload_ids: Vec<u64>,
+        /// H5 引用目标（可选 messageId；正文与附件发送都可引用）。
+        reply_to_message_id: Option<String>,
     },
     /// 重试失败发送（复用同 `clientMsgId`）。
     RetrySend {
@@ -507,6 +589,39 @@ pub enum UiCommand {
         text: String,
         /// 原幂等键。
         client_msg_id: String,
+    },
+    /// H5：设置/取消置顶（本地 core setter；成功走 ConversationPreferenceChanged + 全快照）。
+    SetConversationPinned {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// true=置顶（core 单调 token），false=取消置顶。
+        pinned: bool,
+        /// 本地墙钟毫秒（core 以 max(now,max_pinned+1) 生成 token）。
+        at_ms: i64,
+    },
+    /// H5：设置/取消免打扰（core setter；H2 gate 读取新 muted）。
+    SetConversationMuted {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// true=免打扰（后续消息不 Show；Windows 不撤回已显示 toast）。
+        muted: bool,
+    },
+    /// H5：窗口外引用目标的只读上下文两阶段查询（worker 锁外 fetch；不写 DB/H1）。
+    LoadMessageContext {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// 引用目标 messageId。
+        target_message_id: String,
+        /// 引用目标 seq（≥1）。
+        target_seq: i64,
+        /// 每阶段抓取 limit（1..=200）。
+        limit: u32,
     },
     /// 已读上报（本地推进 + 服务端回执）。
     MarkRead {
@@ -593,8 +708,17 @@ pub enum UiCommand {
         agent_id: String,
         /// 新名字（UI 已本地校验；core 仍会权威校验）。
         name: String,
+        /// 头像：`Some` = 新 data URL/空串清空；`None` = 不改。
+        avatar: Option<String>,
         /// 可见性：`Some` 表示用户改动过（R1 只允许 `private`）；`None` = 不改。
         visibility: Option<String>,
+    },
+    /// 更新本人资料（`PATCH /auth/me`）：昵称/头像至少一个；`None` = 不改，头像空串 = 清空。
+    UpdateProfile {
+        /// 新昵称（UI 已 trim/长度校验；服务端仍会规范空白回退默认值）。
+        nickname: Option<String>,
+        /// 新头像 data URL；空串 = 清空；`None` = 不改。
+        avatar: Option<String>,
     },
     /// 删除自有 agent（联系人页「删除联系人」，M4 §3.2 修订口径：`DELETE /agents/{id}`）。
     ///
@@ -610,10 +734,17 @@ pub enum UiCommand {
         /// `a{n}`。
         agent_id: String,
     },
+    /// 从联系人页打开群聊：本地恢复显示（若隐藏）+ 推最新会话快照，成功后 UI 切会话页选中。
+    OpenGroupConversation {
+        /// 协议群聊 id（`g{n}`）。
+        protocol_id: String,
+    },
     /// 下载/解码一张图片附件（`GET /attachments/{id}`；磁盘缓存命中不联网）→ `AttachmentReady`。
     DownloadAttachment {
         /// 协议文件 id（32 位小写 hex）。
         file_id: String,
+        /// UI 来源：可见图片 ensure_loaded→Decode=AutoPrefetch；点击/重试=Explicit。
+        origin: SubscribeOrigin,
     },
     /// 保存附件到 `Downloads\Pod`（未缓存则先下载；同名不覆盖）→ `AttachmentSaved` / `Notice`。
     SaveAttachment {
@@ -652,6 +783,39 @@ pub enum UiCommand {
     },
     /// 登出/换服/清缓存/清空本机数据时中止全部在途/排队附件下载。
     CancelAllDownloads,
+    /// 附件发送：把一批本地文件加入当前会话待发区（worker 预检 limits/usage/10 条后立即入队）。
+    StartAttachmentUploads {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 协议会话 id。
+        protocol_id: String,
+        /// 选择器/拖放/粘贴得到的本地绝对路径（顺序即用户选择顺序）。
+        paths: Vec<PathBuf>,
+    },
+    /// 取消一个待发上传（Queued 零网络移除；Uploading 置取消令牌；Ready 走 best-effort DELETE）。
+    CancelAttachmentUpload {
+        /// upload id（待发项身份）。
+        upload_id: u64,
+    },
+    /// 重试一个 Failed 待发项（同 upload_id / 同 X-Upload-Id；重排类内 FIFO 尾部）。
+    RetryAttachmentUpload {
+        /// upload id。
+        upload_id: u64,
+    },
+    /// 移除一个待发项（Ready 时 best-effort DELETE；Uploading 时取消）。
+    RemoveAttachmentUpload {
+        /// upload id。
+        upload_id: u64,
+    },
+    /// 刷新附件 limits/usage（登录成功后 UI 触发；失败保留旧值/默认）。
+    RefreshAttachmentMeta,
+    /// 获取「清理服务器附件」preview（GET /attachments/cleanup-preview；server 权威，不缓存）。
+    AttachmentCleanupPreview,
+    /// 提交清理服务器附件（POST /attachments/cleanup；scope 严格 token；响应 usage 回写 core）。
+    CleanupAttachments {
+        /// `older_than_7d` / `within_7d` / `all`（UI 只透传，core 校验）。
+        scope: String,
+    },
     /// 更新附件下载目录（`None` = 恢复默认 `Downloads\Pod`）。
     SetDownloadDir {
         /// 用户选择的目录；`None` 恢复默认。
@@ -700,7 +864,26 @@ pub struct ConversationSnapshot {
     pub protocol_id: String,
     /// 本地/服务端高水位 `seq`。
     pub last_seq: i64,
+    /// 数据库原始标题（空串保留；H2 通知 gate 的 raw_title，不用 view 的空标题→id 回退）。
+    pub raw_title: String,
+    /// 会话静音标记（H2 通知 gate：muted 抑制新消息通知）。
+    pub muted: bool,
+    /// 是否群聊（H2 通知 gate：群前缀判定，来自 protocol type=group）。
+    pub is_group: bool,
     /// 列表视图（`messages` 为空，UI 保留自己的消息窗口）。
+    pub view: Conversation,
+}
+
+/// 联系人页群聊栏快照项（含「本地隐藏但群仍活跃」的 group；独立于可见会话列表）。
+#[derive(Clone, Debug)]
+pub struct ContactGroupSnapshot {
+    /// 视图 id（`view::view_id(protocol_id)`）。
+    pub view_id: ConversationId,
+    /// 协议会话 id。
+    pub protocol_id: String,
+    /// `db.hidden_at.is_some()`：本机隐藏（仍活跃，点行可恢复显示）。
+    pub hidden: bool,
+    /// 群聊列表视图（members/settings 来自 Conversation 单一来源）。
     pub view: Conversation,
 }
 
@@ -716,6 +899,8 @@ pub struct AuthInfo {
     pub device_id: String,
     /// 昵称（服务端权威；缺省已由服务端回填 `Pod 用户`）。
     pub nickname: String,
+    /// 头像（服务端 `AccountProfile.avatar` 快照；空串 = 无）。
+    pub avatar: String,
     /// 恢复种子（`None` = 普通登录；`RecoverySeed` 的 `Debug` 已脱敏）。
     pub recovery_seed: Option<pod_core::crypto::RecoverySeed>,
 }
@@ -841,6 +1026,8 @@ pub enum WorkerEvent {
     SyncFailed(String),
     /// 会话列表快照（整体替换）。
     Conversations(Vec<ConversationSnapshot>),
+    /// 联系人页群聊栏快照（所有活跃 group，含本机隐藏；整体替换）。
+    ContactGroups(Vec<ContactGroupSnapshot>),
     /// 隐藏会话结果（成功/失败）；成功后随后由 `ConversationsChanged` 推列表快照。
     ConversationHidden {
         /// 被隐藏的视图 id。
@@ -869,6 +1056,8 @@ pub enum WorkerEvent {
         last_seq: i64,
         /// 本地是否还有更早一页（上滑加载入口是否可用）。
         has_more: bool,
+        /// U-15：本快照是否为 warm-start 尚未完成时的空本地窗口（不可当 loaded-empty）。
+        warm_pending: bool,
     },
     /// 更早一页消息（`beforeSeq` 前插；UI 按 `before_seq` 丢弃陈旧结果）。
     EarlierMessages {
@@ -885,6 +1074,57 @@ pub enum WorkerEvent {
     },
     /// 更早一页读取失败（UI 清在途 + 提示，可再次上滑重试）。
     EarlierMessagesFailed {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 请求锚点（UI 用来清对应在途状态）。
+        before_seq: i64,
+        /// 可读错误文案。
+        error: String,
+    },
+    /// 显式远端更早一页加载成功（`Core::load_older_messages`；实际消息经 Core 的
+    /// `MessageAppended` 前插，本事件只更新“远端还有没有更早”的状态与锚点）。
+    OlderMessages {
+        /// 视图 id。
+        view_id: ConversationId,
+        /// 请求锚点（`Core::load_older_messages` 的 `before_seq`）。
+        before_seq: i64,
+        /// 服务端本页返回的条数。
+        fetched: u32,
+        /// 本页最小已确认 `seq`（空页为 `None`）。
+        head_seq: Option<i64>,
+        /// 服务端是否还有更早（独立于本地 has_more；只用 core 返回值）。
+        server_has_more: bool,
+    },
+    /// H5：窗口外引用上下文查询成功（只读临时窗口；不并入本地 rows/DB）。
+    MessageContextLoaded {
+        /// 视图 id（发起时的会话）。
+        view_id: ConversationId,
+        /// 引用目标 messageId。
+        target_message_id: String,
+        /// 引用目标 seq。
+        target_seq: i64,
+        /// 只读上下文消息（seq 升序；demo 视图投影；无 local row id/state）。
+        messages: Vec<crate::demo::Message>,
+        /// before 中是否找到 target。
+        target_found: bool,
+        /// after 是否成功加载（false + after_error_code = partial）。
+        after_loaded: bool,
+        /// after 非 auth 失败机读 code（`None` = 成功）。
+        after_error_code: Option<String>,
+    },
+    /// H5：引用上下文查询失败（before/auth 等；UI 可提示并保留原文不可用）。
+    MessageContextFailed {
+        /// 视图 id（发起时的会话）。
+        view_id: ConversationId,
+        /// 引用目标 messageId。
+        target_message_id: String,
+        /// 引用目标 seq。
+        target_seq: i64,
+        /// 可读错误文案。
+        error: String,
+    },
+    /// 显式远端更早一页失败（UI 清在途、可再次上滑重试）；不改变本地 has_more。
+    OlderMessagesFailed {
         /// 视图 id。
         view_id: ConversationId,
         /// 请求锚点（UI 用来清对应在途状态）。
@@ -974,6 +1214,10 @@ pub enum WorkerEvent {
         /// 可读错误文案（保留服务端 `code`/`message`）。
         error: String,
     },
+    /// 本人资料更新成功（服务端权威 AccountProfile；昵称/头像已更新）。
+    ProfileUpdated(pod_core::net::AccountProfile),
+    /// 本人资料更新失败（页内错误条；不改当前账号资料/会话记录）。
+    ProfileUpdateFailed(String),
     /// 删除 agent 成功（联系人页关闭确认/编辑弹窗；随后自动推新 `Agents` 快照）。
     AgentDeleted {
         /// `a{n}`。
@@ -992,6 +1236,13 @@ pub enum WorkerEvent {
         agent_id: String,
         /// 协议会话 id（`c{n}`）或可读错误。
         result: Result<String, String>,
+    },
+    /// 从联系人页打开群聊：已恢复显示并推快照；`Ok` 时 UI 切到会话页并选中。
+    GroupConversation {
+        /// 协议群聊 id（`g{n}`）。
+        protocol_id: String,
+        /// 成功或可读错误。
+        result: Result<(), String>,
     },
     /// 本地内核不可用（动态页错误条 + 重试）。
     CoreUnavailable(String),
@@ -1066,8 +1317,49 @@ pub enum WorkerEvent {
         /// 协议文件 id。
         file_id: String,
     },
+    /// 附件发送待发区/limits/usage 的快照（整体替换；每次入队/进度/结果/取消/到期发布）。
+    AttachmentUploads(crate::attachment_send::AttachmentUploadState),
+    /// 附件清理 preview 回包（`Ok` = server 权威 buckets/usage；`Err` = 弹窗内错误，可重试）。
+    AttachmentCleanupPreview(Result<pod_core::net::AttachmentCleanupPreview, String>),
+    /// 附件清理提交结果（`Ok` = server 响应 removed/usage；`Err` = 弹窗内错误，可重试）。
+    AttachmentCleanupResult(Result<pod_core::net::AttachmentCleanupResult, String>),
+    /// 群聊管理操作成功（core 已写本地单源并发既有 ConversationsChanged；UI 等快照刷新）。
+    GroupActionDone {
+        /// 操作类别。
+        action: GroupActionKind,
+        /// 群聊协议 id（create 成功为新 gid）。
+        group_id: String,
+        /// add/remove 的 agent id；其它操作为 None。
+        agent_id: Option<String>,
+    },
+    /// 群聊管理操作失败（保留服务端错误码/文案；不改本地结构状态）。
+    GroupActionFailed {
+        /// 操作类别。
+        action: GroupActionKind,
+        /// 目标协议群聊 id（create 失败为空串）。
+        group_id: String,
+        /// 可读错误文案（保留服务端 `code`/`message`）。
+        error: String,
+    },
     /// worker 已停止（线程即将结束）。
     Stopped,
+}
+
+/// 群聊一期：worker 管理操作类别（`GroupActionDone/Failed` 的结果关联键）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupActionKind {
+    /// `create_group`。
+    Create,
+    /// `rename_group`。
+    Rename,
+    /// `update_group_settings`。
+    UpdateSettings,
+    /// `add_group_agent`。
+    AddAgent,
+    /// `remove_group_member`。
+    RemoveMember,
+    /// `dissolve_group`。
+    Dissolve,
 }
 
 impl WorkerEvent {
@@ -1102,10 +1394,10 @@ pub struct WorkerConfig {
     pub tick: Duration,
     /// 新设备入网轮询间隔（默认约 2 秒；测试注入更短间隔）。
     pub enrollment_poll: Duration,
-    /// 消息补拉（BackfillNeeded）每轮可重试错误最多尝试次数（含首次；默认
-    /// [`backfill::BACKFILL_MAX_ATTEMPTS`] = 3 → 首次 + 2 次重试）。
+    /// 消息补拉（BackfillNeeded）每轮可重试错误最多尝试次数（含首次；默认取 core
+    /// SyncSchedulerConfig::default() = 3 → 首次 + 2 次重试）。兼容字段；仅作 scheduler config 覆盖。
     pub backfill_max_attempts: u32,
-    /// 消息补拉重试退避（默认 `[500ms, 1s]`，见 [`backfill::BACKFILL_RETRY_BACKOFF`]）。
+    /// 消息补拉重试退避（默认 core `[500ms, 1s]`）；兼容字段，仅作 scheduler config 覆盖。
     pub backfill_backoff: [Duration; 2],
     /// 是否启动 SSE 常驻 runtime + 同步监督器（离线/单测注入 `false`）。
     pub start_sse: bool,
@@ -1142,8 +1434,8 @@ impl WorkerConfig {
             cancel_poll: Duration::from_millis(CANCEL_POLL_MILLIS),
             tick: Duration::from_millis(EVENT_TICK_MILLIS),
             enrollment_poll: ENROLLMENT_POLL_INTERVAL,
-            backfill_max_attempts: backfill::BACKFILL_MAX_ATTEMPTS,
-            backfill_backoff: backfill::BACKFILL_RETRY_BACKOFF,
+            backfill_max_attempts: sync_maintenance::default_backfill_max_attempts(),
+            backfill_backoff: sync_maintenance::default_backfill_backoff(),
             start_sse: true,
             in_memory: false,
             transport: None,
@@ -1188,7 +1480,7 @@ impl WorkerConfig {
             tick: Duration::from_millis(EVENT_TICK_MILLIS),
             enrollment_poll: ENROLLMENT_POLL_INTERVAL,
             // 测试配置：退避缩短到毫秒级（生产 production() 保持契约的 500ms/1s）。
-            backfill_max_attempts: backfill::BACKFILL_MAX_ATTEMPTS,
+            backfill_max_attempts: sync_maintenance::default_backfill_max_attempts(),
             backfill_backoff: [Duration::from_millis(1), Duration::from_millis(2)],
             start_sse: false,
             in_memory: true,
@@ -1626,30 +1918,34 @@ pub const DEVICE_PLATFORM: &str = "windows";
 
 /// 由注册/找回结果构造 UI 账号快照（昵称缺省用 `Pod 用户`，不再回退 username——账号 v2 无此字段）。
 fn auth_info(outcome: AuthOutcome) -> AuthInfo {
-    let nickname = if outcome.session.account.nickname.trim().is_empty() {
+    let account = outcome.session.account;
+    let nickname = if account.nickname.trim().is_empty() {
         DEFAULT_NICKNAME.to_owned()
     } else {
-        outcome.session.account.nickname.clone()
+        account.nickname.clone()
     };
     AuthInfo {
         account_id: outcome.session.account_id,
         device_id: outcome.session.device_id,
         nickname,
+        avatar: account.avatar,
         recovery_seed: outcome.recovery_seed,
     }
 }
 
 /// 挑战登录结果（`LoginOutcome::Authenticated` 没有一次性找回码）→ UI 账号快照。
 fn auth_info_from_session(session: pod_core::net::SessionInfo) -> AuthInfo {
-    let nickname = if session.account.nickname.trim().is_empty() {
+    let account = session.account;
+    let nickname = if account.nickname.trim().is_empty() {
         DEFAULT_NICKNAME.to_owned()
     } else {
-        session.account.nickname
+        account.nickname.clone()
     };
     AuthInfo {
         account_id: session.account_id,
         device_id: session.device_id,
         nickname,
+        avatar: account.avatar,
         recovery_seed: None,
     }
 }
@@ -1763,8 +2059,26 @@ struct Worker {
     enrollment: Option<EnrollmentProgress>,
     /// 附件异步下载器（同一 worker 网络 runtime 的 task + 结果通道；worker 主循环只做非阻塞轮询）。
     downloads: Downloads,
+    /// 聊天附件发送上传管理器（core 共享 UploadScheduler + 锁外流式上传；仅 worker 线程访问）。
+    uploads: uploads::Uploads,
     /// 附件下载保存目录：`None` = 默认 `Downloads\Pod`；可在设置→文件与缓存修改。
     download_save_dir: Option<PathBuf>,
+    /// 最近一次 `LoadMessages` 的协议会话 id（warm-start 当前会话优先）。
+    active_conversation: Option<String>,
+    /// 最近一次 `LoadMessages` 的视图 id（当前会话 warm 成功后重发本地最新页快照用）。
+    active_view: Option<ConversationId>,
+    /// H1：共享 backfill/warm-start 调度状态机（单 lane；host 仅触发/执行/报告）。
+    sync_scheduler: SyncMaintenanceScheduler,
+    /// host 单调 now 的零点（只同源比较；状态机自身不读时钟）。
+    sync_clock_origin: Instant,
+    /// scheduler 返回的最近 wake_at_ms（None = 无定时任务；主循环按它缩短等待）。
+    sync_wake_at_ms: Option<u64>,
+    /// 测试注入：固定 now_ms（不睡真实时间）。
+    #[cfg(test)]
+    sync_test_now_ms: Option<u64>,
+    /// 最近一次完整 `/conversations` 响应里的活跃 group id（含本机隐藏的）；
+    /// `None` = 本轮登录尚未拿到完整响应（不做「已解散」过滤，仅展示本地已知群）。
+    active_group_ids: Option<HashSet<String>>,
     /// FLOW-PERF-01：异步网络任务（RefreshSync/MarkRead/Send）完成回执的收发两端。
     /// `net_tx` 由网络 runtime 的 task 发送，worker 主循环非阻塞 poll（同附件下载）。
     net_tx: Sender<NetJobOutcome>,
@@ -1794,8 +2108,12 @@ impl Worker {
             .build()
             .map_err(|error| format!("创建后台网络 runtime 失败：{error}"))?;
         let key_store = Arc::new(RuntimeKeyStore::new(Arc::clone(&config.key_vault)));
-        let downloads = Downloads::spawn(net.handle());
+        let downloads = Downloads::new(net.handle().clone());
+        let uploads = uploads::Uploads::new(net.handle().clone());
         let download_save_dir = config.attachment_save_dir.clone();
+        let sync_scheduler =
+            SyncMaintenanceScheduler::new(sync_maintenance::scheduler_config_for_worker(&config));
+        let sync_clock_origin = Instant::now();
         let (net_tx, net_rx) = mpsc::channel::<NetJobOutcome>();
         let event_epoch = signal.session_epoch();
         let mut worker = Self {
@@ -1816,7 +2134,16 @@ impl Worker {
             key_notice_sent: false,
             enrollment: None,
             downloads,
+            uploads,
             download_save_dir,
+            active_conversation: None,
+            active_view: None,
+            sync_scheduler,
+            sync_clock_origin,
+            sync_wake_at_ms: None,
+            #[cfg(test)]
+            sync_test_now_ms: None,
+            active_group_ids: None,
             net_tx,
             net_rx,
             sync_in_flight: false,
@@ -1831,6 +2158,8 @@ impl Worker {
 
     /// 打开（或重试打开）本地内核并推送动态第一页。
     fn start_core(&mut self) {
+        // 重开内核后旧会话/退避失效；pending 由新内核重新给出。
+        self.reset_warm_start_state();
         // 重开内核会丢失 core 内存里的 pending 入网记录：先本地取消（仅本地）。
         self.cancel_enrollment_silently();
         self.core = None;
@@ -1922,6 +2251,8 @@ impl Worker {
             self.poll_download_results();
             // 1.6) FLOW-PERF-01：异步网络任务（RefreshSync/MarkRead/Send）的完成回执。
             self.poll_net_jobs();
+            // 1.7) 聊天附件上传：收进度/结果 → core UploadScheduler → 发布待发区快照。
+            self.poll_uploads();
             // 2) SSE → 本地库 → 事件 → UI（含结构快照与状态迁移）。
             self.pump_core_events();
             // 3) 事件驱动的结构同步（rev 变化/恢复在线；1s 节流）。
@@ -1931,8 +2262,15 @@ impl Worker {
             if self.signal.shutdown() {
                 break;
             }
-            // 4) 等命令或心跳（无命令时也要继续泵 SSE 事件）。
-            match commands.recv_timeout(self.config.tick) {
+            // 4) 等命令、心跳或 sync-maintenance 的下一次 wake（不忙轮询；离线/未登录忽略 wake）。
+            let mut wait = self.config.tick;
+            if self.sync_maintenance_active()
+                && let Some(wake_at_ms) = self.sync_wake_at_ms
+            {
+                let remaining = wake_at_ms.saturating_sub(self.sync_now_ms());
+                wait = wait.min(Duration::from_millis(remaining.max(1)));
+            }
+            match commands.recv_timeout(wait) {
                 Ok(queued) => {
                     self.signal.clear_cancel();
                     self.dispatch(queued.command, queued.epoch, queued.request_id, &mut stop);
@@ -1973,13 +2311,85 @@ impl Worker {
                 before_seq,
                 limit,
             } => self.handle_load_earlier_messages(view_id, &protocol_id, before_seq, limit),
+            UiCommand::LoadOlderMessages {
+                view_id,
+                protocol_id,
+                before_seq,
+                limit,
+            } => self.handle_load_older_messages(view_id, &protocol_id, before_seq, limit),
+            UiCommand::CreateGroup { name, agent_ids } => {
+                self.handle_create_group(name, agent_ids);
+            }
+            UiCommand::RenameGroup { group_id, name } => self.handle_rename_group(group_id, name),
+            UiCommand::UpdateGroupSettings { group_id, patch } => {
+                self.handle_update_group_settings(group_id, patch);
+            }
+            UiCommand::AddGroupAgent { group_id, agent_id } => {
+                self.handle_add_group_agent(group_id, agent_id);
+            }
+            UiCommand::RemoveGroupMember {
+                group_id,
+                member_kind,
+                member_id,
+            } => self.handle_remove_group_member(group_id, member_kind, member_id),
+            UiCommand::DissolveGroup { group_id } => self.handle_dissolve_group(group_id),
             UiCommand::Send {
+                view_id,
                 protocol_id,
                 text,
                 client_msg_id,
                 at_ms,
-                ..
-            } => self.handle_send(protocol_id, text, client_msg_id, at_ms),
+                reply_to_message_id,
+            } => self.handle_send(
+                view_id,
+                protocol_id,
+                text,
+                client_msg_id,
+                at_ms,
+                Vec::new(),
+                reply_to_message_id,
+            ),
+            UiCommand::SendWithAttachments {
+                view_id,
+                protocol_id,
+                text,
+                client_msg_id,
+                at_ms,
+                upload_ids,
+                reply_to_message_id,
+            } => self.handle_send(
+                view_id,
+                protocol_id,
+                text,
+                client_msg_id,
+                at_ms,
+                upload_ids,
+                reply_to_message_id,
+            ),
+            UiCommand::SetConversationPinned {
+                view_id,
+                protocol_id,
+                pinned,
+                at_ms,
+            } => self.handle_set_conversation_pinned(view_id, protocol_id, pinned, at_ms),
+            UiCommand::SetConversationMuted {
+                view_id,
+                protocol_id,
+                muted,
+            } => self.handle_set_conversation_muted(view_id, protocol_id, muted),
+            UiCommand::LoadMessageContext {
+                view_id,
+                protocol_id,
+                target_message_id,
+                target_seq,
+                limit,
+            } => self.handle_load_message_context(
+                view_id,
+                protocol_id,
+                target_message_id,
+                target_seq,
+                limit,
+            ),
             UiCommand::RetrySend {
                 protocol_id,
                 text,
@@ -2028,14 +2438,21 @@ impl Worker {
             UiCommand::UpdateAgent {
                 agent_id,
                 name,
+                avatar,
                 visibility,
-            } => self.handle_update_agent(agent_id, name, visibility),
+            } => self.handle_update_agent(agent_id, name, avatar, visibility),
+            UiCommand::UpdateProfile { nickname, avatar } => {
+                self.handle_update_profile(nickname, avatar);
+            }
             UiCommand::DeleteAgent { agent_id } => self.handle_delete_agent(agent_id),
             UiCommand::OpenAgentConversation { agent_id } => {
                 self.handle_open_agent_conversation(&agent_id);
             }
-            UiCommand::DownloadAttachment { file_id } => {
-                self.handle_download_attachment(&file_id);
+            UiCommand::OpenGroupConversation { protocol_id } => {
+                self.handle_open_group_conversation(&protocol_id);
+            }
+            UiCommand::DownloadAttachment { file_id, origin } => {
+                self.handle_download_attachment_with_origin(&file_id, origin);
             }
             UiCommand::SaveAttachment { file_id, name } => {
                 self.handle_save_attachment(&file_id, &name);
@@ -2056,6 +2473,23 @@ impl Worker {
                 self.handle_cancel_attachment_preview(&file_id);
             }
             UiCommand::CancelAllDownloads => self.handle_cancel_all_downloads(),
+            UiCommand::StartAttachmentUploads {
+                view_id,
+                protocol_id,
+                paths,
+            } => self.handle_start_attachment_uploads(view_id, protocol_id, paths),
+            UiCommand::CancelAttachmentUpload { upload_id } => {
+                self.handle_cancel_attachment_upload(upload_id);
+            }
+            UiCommand::RetryAttachmentUpload { upload_id } => {
+                self.handle_retry_attachment_upload(upload_id);
+            }
+            UiCommand::RemoveAttachmentUpload { upload_id } => {
+                self.handle_remove_attachment_upload(upload_id);
+            }
+            UiCommand::RefreshAttachmentMeta => self.refresh_attachment_meta(),
+            UiCommand::AttachmentCleanupPreview => self.handle_attachment_cleanup_preview(),
+            UiCommand::CleanupAttachments { scope } => self.handle_cleanup_attachments(scope),
             UiCommand::SetDownloadDir { dir } => {
                 self.download_save_dir = dir
                     .as_deref()
@@ -2087,7 +2521,10 @@ impl Worker {
     fn finish(&mut self) {
         // 关闭下载任务入口：取消在途 task，丢弃后续结果（下载 task 与 worker 共用网络 runtime）
         //（退出后的旧下载结果一律丢弃，不写缓存、不发事件）。
+        self.uploads.dispose();
         self.downloads.close();
+        self.sync_scheduler.reset();
+        self.sync_wake_at_ms = None;
         self.cancel_enrollment_silently();
         self.stop_sse();
         if let Some(core) = self.core.as_mut() {
@@ -2143,7 +2580,7 @@ impl Worker {
                 .map(|error| format!("应用同步事件失败：{error}"));
             // D-BF10：apply 之后、poll 之前做本地缺口对账（`if_due` 内部 30s 节流、仅在线；
             // 不触发网络）。对账合成的 `BackfillNeeded` 留在 core 事件队列，与同步事件**同一批**
-            // 由 `poll_events` 取出 → 下面统一收集 → `process_backfill_requests`。即使本批没有
+            // 由 `poll_events` 取出 → 下面 `sync_enqueue_backfill` 交给 core scheduler。即使本批没有
             // 任何同步事件也不能提前 return（故对账必须放在 `events.is_empty()` 判断之前）。
             let reconcile_error = match test_reconcile_error {
                 Some(error) => Some(error),
@@ -2162,16 +2599,21 @@ impl Worker {
             self.emit(WorkerEvent::Notice(format!("本地缺口对账失败：{error}")));
         }
         if events.is_empty() {
+            self.process_sync_maintenance_if_due();
             return;
         }
         let mut forward = Vec::new();
         let mut conversations_changed = false;
         let mut moments_changed = false;
         let mut refresh = false;
-        // `BackfillNeeded` 只收集不在此循环内调用（不阻塞/不重入）；循环结束后统一补拉。
-        let mut backfill_requests: Vec<BackfillRequest> = Vec::new();
         for event in events {
             match event {
+                // H5：pin/mute pref 增量先转发，并置 conversations_changed 发全快照（core 正常
+                // 随后还会发 ConversationsChanged；两者同一批也只发一次最终快照）。
+                Event::ConversationPreferenceChanged { .. } => {
+                    conversations_changed = true;
+                    forward.push(event);
+                }
                 Event::MessageAppended { .. } | Event::MessageUpdated { .. } => {
                     conversations_changed = true;
                     forward.push(event);
@@ -2197,6 +2639,7 @@ impl Worker {
                             StateSignal::SyncSucceeded,
                             Some(format!("在线（rev {rev}）")),
                         );
+                        self.sync_note_online(pod_core::runtime::SyncTrigger::SyncStateChanged);
                     }
                     refresh = true;
                 }
@@ -2212,10 +2655,13 @@ impl Worker {
                     self.emit(WorkerEvent::Notice(format!("{scope}: {message}")));
                 }
                 Event::BackfillNeeded(request) => {
-                    // 消息缺口：收集后经 `Core::backfill_conversation` 续补（见 `worker::backfill`）。
-                    // 不在此处弹 Notice（成功静默；失败在补拉结束统一提示）；不递归 pump——
-                    // 补回消息的 MessageAppended/Updated 由下一轮 `pump_core_events` 消费。
-                    backfill_requests.push(request);
+                    // H1：只把 core 事实转发给 scheduler（host 不建队列/不算退避）；
+                    // 后续由 process_sync_maintenance 取 action、调 core.backfill_conversation。
+                    self.sync_enqueue_backfill(
+                        &request.conversation_id,
+                        request.after_seq,
+                        request.until_seq,
+                    );
                 }
                 Event::SessionStarted { .. } | Event::Shutdown | Event::QueryResult { .. } => {}
             }
@@ -2232,12 +2678,9 @@ impl Worker {
         if refresh && self.logged_in {
             self.pending_refresh = true;
         }
-        // 4) 消息缺口补拉：事件循环结束后统一处理（每缺口续调/重试状态机见 `worker::backfill`）。
-        //    不递归 pump；主循环下一轮（`recv_timeout(tick)` 后）会把补回消息的事件送入既有
-        //    `MessageAppended/Updated` 转发与会话快照刷新。
-        if !backfill_requests.is_empty() {
-            self.process_backfill_requests(&backfill_requests);
-        }
+        // 4) H1 sync maintenance：BackfillNeeded/trigger 已交给 scheduler；此处仅当 host gate
+        //    通过且 wake 到期时消费 next action（最多 1 个 in-flight；不递归 pump）。
+        self.process_sync_maintenance_if_due();
     }
 
     /// 测试缝：取出一次注入的对账错误（仅 `cfg(test)` 可注入；生产恒为 `None`）。
@@ -2258,6 +2701,11 @@ impl Worker {
         self.state_signal(StateSignal::ConnectionPhase(phase), Some(detail));
         if phase.is_online() {
             self.pending_refresh = true;
+            if self.logged_in {
+                self.sync_trigger(pod_core::runtime::SyncTrigger::Online);
+            }
+        } else if matches!(phase, SyncPhase::Offline | SyncPhase::Terminal) && self.logged_in {
+            self.sync_trigger(pod_core::runtime::SyncTrigger::Offline);
         }
     }
 
@@ -2270,6 +2718,9 @@ impl Worker {
             && self.logged_in
         {
             self.logged_in = false;
+            self.uploads.dispose();
+            self.downloads.dispose();
+            self.reset_warm_start_state();
             self.stop_sse();
             self.emit(WorkerEvent::LoggedOut {
                 reason: Some("登录状态失效：token 已清（请重新登录）".to_owned()),
@@ -2284,6 +2735,9 @@ impl Worker {
     /// `AuthRequired`（401/致命 closed）→ 回登录页（token 已由内核清除）。
     fn on_auth_required(&mut self, reason: AuthRequiredReason) {
         self.logged_in = false;
+        self.uploads.dispose();
+        self.downloads.dispose();
+        self.reset_warm_start_state();
         self.session_state = Some(SessionState::LoggedOut);
         self.stop_sse();
         self.emit(WorkerEvent::LoggedOut {

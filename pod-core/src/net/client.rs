@@ -33,7 +33,9 @@
 //! - 不重试、不调度：重试/退避属于 `sync`/`runtime` 的职责（core/02 §6.4）。
 
 use std::fmt;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -42,22 +44,29 @@ use crate::crypto::{DeviceKey, build_password_login_message, sign_login_with_rol
 use crate::error::{AuthRequiredReason, CoreError, TransportKind};
 use crate::protocol::PROTOCOL_VERSION;
 use crate::protocol::types::{
-    ConversationListResponse, ConversationType, CreateConversationRequest,
+    Conversation, ConversationListResponse, ConversationType, CreateConversationRequest,
     CreateConversationResponse, MessagePage, ReadRequest, ReadResponse, Role, SendMessageRequest,
     SendMessageResponse,
 };
+use crate::sync::CancelToken;
 
 use super::auth::AuthSession;
 use super::dto::{
-    AccountProfile, AckResponse, Agent, AgentListResponse, AgentResponse, ChallengeRequest,
-    ChallengeResponse, CreateAgentRequest, DeviceInfo, DeviceListResponse, DeviceRegistration,
-    DeviceRenameRequest, DeviceRequestApproveRequest, DeviceRequestApproveResponse,
-    DeviceRequestCreateRequest, DeviceRequestCreateResponse, DeviceRequestListResponse,
-    DeviceRequestRejectRequest, DeviceRequestStatus, Harness, InfoResponse, IssuedToken,
-    LoginRequest, LoginResponse, PasswordLoginRequest, RecoverChallengeRequest,
-    RecoverChallengeResponse, RecoverRequest, RegisterHarnessRequest, RegisterHarnessResponse,
-    RegisterRequest, RegisterResponse, SyncResponse, TypingRequest, UpdateAgentRequest,
-    UploadAttachmentResponse,
+    AccountProfile, AckResponse, AddGroupMemberRequest, Agent, AgentListResponse, AgentResponse,
+    ChallengeRequest, ChallengeResponse, CreateAgentRequest, CreateGroupRequest, DeviceInfo,
+    DeviceListResponse, DeviceRegistration, DeviceRenameRequest, DeviceRequestApproveRequest,
+    DeviceRequestApproveResponse, DeviceRequestCreateRequest, DeviceRequestCreateResponse,
+    DeviceRequestListResponse, DeviceRequestRejectRequest, DeviceRequestStatus,
+    DissolveGroupResponse, GroupConversationResponse, GroupSettings, GroupSettingsPatch,
+    GroupSettingsResponse, Harness, InfoResponse, IssuedToken, LoginRequest, LoginResponse,
+    PasswordLoginRequest, RecoverChallengeRequest, RecoverChallengeResponse, RecoverRequest,
+    RegisterHarnessRequest, RegisterHarnessResponse, RegisterRequest, RegisterResponse,
+    RenameGroupRequest, SyncResponse, TypingRequest, UpdateAgentRequest, UpdateProfileRequest,
+    UpdateProfileResponse, UploadAttachmentResponse,
+};
+use super::dto::{
+    AttachmentCleanupPreview, AttachmentCleanupRequest, AttachmentCleanupResult, AttachmentUsage,
+    AttachmentUsageResponse,
 };
 use super::transport::{HttpMethod, HttpRequest, HttpResponse, HttpTransport};
 use super::{parse_server_error, percent_encode_utf8};
@@ -69,6 +78,19 @@ enum ErrorMode {
     Auth,
     /// 需要 token 的端点：401 → `AuthRequired`。
     Api,
+}
+
+/// 上传专用超时：连续无进展 60s（attachment-send-contract §4.7）。
+pub const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 上传专用超时：单次 attempt 总上限 30min；不沿用 HTTP 全局 request_timeout（30s）。
+pub const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn upload_timeout_error(message: &str) -> CoreError {
+    CoreError::Transport {
+        kind: TransportKind::Timeout,
+        message: message.to_owned(),
+        retryable: true,
+    }
 }
 
 /// 登录/注册成功后的会话快照（**不含 token 明文**；token 已写入 [`AuthSession`]）。
@@ -398,6 +420,21 @@ impl ApiClient {
         })
     }
 
+    /// `PATCH /auth/me`（本人账号资料：只发送 `Some` 字段，`None` = 不改）。
+    ///
+    /// 成功返回更新后的 `AccountProfile`（服务端权威：昵称已归一、头像原样/空串清空）。
+    /// 至少一个字段由调用方/服务端校验；这里原样透传错误（400 `invalid_request` /
+    /// `invalid_nickname` / `invalid_avatar` 等），401 按 API 端点映射为 `AuthRequired`。
+    pub async fn update_profile(
+        &self,
+        request: &UpdateProfileRequest,
+    ) -> Result<AccountProfile, CoreError> {
+        let http_request =
+            self.authorized(self.json_request(HttpMethod::Patch, "/auth/me", request)?)?;
+        let response: UpdateProfileResponse = self.call(http_request, ErrorMode::Api).await?;
+        Ok(response.account)
+    }
+
     /// `POST /auth/device-requests`（新设备创建 pending）。
     pub async fn create_device_request(
         &self,
@@ -606,6 +643,90 @@ impl ApiClient {
         self.call(request, ErrorMode::Api).await
     }
 
+    // -----------------------------------------------------------------
+    // 群聊一期管理端点（group-chat-contract v1 §4；只 app token；权限/校验在 server）
+    // -----------------------------------------------------------------
+
+    /// POST /groups：建群（请求者 account 自动成为唯一 owner）。
+    pub async fn create_group(
+        &self,
+        request: &CreateGroupRequest,
+    ) -> Result<Conversation, CoreError> {
+        let request =
+            self.authorized(self.json_request(HttpMethod::Post, "/groups", request)?)?;
+        let response: GroupConversationResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.group)
+    }
+
+    /// PATCH /groups/{gid}：改群名（owner 判定在 server）。
+    pub async fn rename_group(
+        &self,
+        group_id: &str,
+        request: &RenameGroupRequest,
+    ) -> Result<Conversation, CoreError> {
+        let path = format!("/groups/{}", path_segment(group_id, "groupId")?);
+        let request = self.authorized(self.json_request(HttpMethod::Patch, &path, request)?)?;
+        let response: GroupConversationResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.group)
+    }
+
+    /// PATCH /groups/{gid}/settings：改两项占位开关；返回服务端三字段 settings 快照。
+    pub async fn update_group_settings(
+        &self,
+        group_id: &str,
+        patch: &GroupSettingsPatch,
+    ) -> Result<GroupSettings, CoreError> {
+        let path = format!("/groups/{}/settings", path_segment(group_id, "groupId")?);
+        let request = self.authorized(self.json_request(HttpMethod::Patch, &path, patch)?)?;
+        let response: GroupSettingsResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.settings)
+    }
+
+    /// POST /groups/{gid}/members：加自己的 agent（重复/开关/上限等由 server 判定）。
+    pub async fn add_group_agent(
+        &self,
+        group_id: &str,
+        request: &AddGroupMemberRequest,
+    ) -> Result<Conversation, CoreError> {
+        let path = format!("/groups/{}/members", path_segment(group_id, "groupId")?);
+        let request = self.authorized(self.json_request(HttpMethod::Post, &path, request)?)?;
+        let response: GroupConversationResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.group)
+    }
+
+    /// DELETE /groups/{gid}/members/{memberKind}/{memberId}：移除成员（一期仅 agent）。
+    pub async fn remove_group_member(
+        &self,
+        group_id: &str,
+        member_kind: &str,
+        member_id: &str,
+    ) -> Result<Conversation, CoreError> {
+        let path = format!(
+            "/groups/{}/members/{}/{}",
+            path_segment(group_id, "groupId")?,
+            path_segment(member_kind, "memberKind")?,
+            path_segment(member_id, "memberId")?
+        );
+        let request = self.authorized(
+            HttpRequest::new(HttpMethod::Delete, self.url(&path, &[]))
+                .with_header("Accept", "application/json"),
+        )?;
+        let response: GroupConversationResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.group)
+    }
+
+    /// POST /groups/{gid}/dissolve：解散（owner；无 body；之后 server 不再返回该群）。
+    pub async fn dissolve_group(&self, group_id: &str) -> Result<(), CoreError> {
+        let path = format!("/groups/{}/dissolve", path_segment(group_id, "groupId")?);
+        let request = self.authorized(
+            HttpRequest::new(HttpMethod::Post, self.url(&path, &[]))
+                .with_header("Accept", "application/json"),
+        )?;
+        let response: DissolveGroupResponse = self.call(request, ErrorMode::Api).await?;
+        let _ = response.ok;
+        Ok(())
+    }
+
     /// `GET /conversations/{id}/messages?limit&beforeSeq|afterSeq`（始终按 `seq` 升序）。
     pub async fn list_messages(
         &self,
@@ -775,6 +896,190 @@ impl ApiClient {
             .with_body(bytes);
         let request = self.authorized(request)?;
         self.call(request, ErrorMode::Api).await
+    }
+
+    /// 流式上传文件（POST /attachments；不把整文件读入 Vec）。
+    ///
+    /// - X-File-Name 使用与旧 upload_attachment 相同的 UTF-8 percent 编码一次；
+    /// - Content-Length 精确 = 实际文件大小；body 由 transport 按 64KiB 流式发送；
+    /// - 无进展 60s / 总 30min（UPLOAD_IDLE_TIMEOUT/UPLOAD_TOTAL_TIMEOUT），不用全局 30s；
+    /// - progress 仅 10Hz/5%/末次回调（0..=total），但每次实际字节都会刷新无进展计时；
+    /// - cancel token 触发或 drop 本 future 都中止请求；上传成功必须等 200 解析完成；
+    /// - upload_id 可选（X-Upload-Id，1–64 [A-Za-z0-9_-]），同一次 logical upload 的重试复用。
+    pub async fn upload_attachment_file(
+        &self,
+        file_name: &str,
+        file_path: &Path,
+        upload_id: Option<&str>,
+        progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancelToken,
+    ) -> Result<UploadAttachmentResponse, CoreError> {
+        if file_name.is_empty() {
+            return Err(protocol_bad_argument("X-File-Name 不能为空（草案 §9.1）"));
+        }
+        if let Some(upload_id) = upload_id {
+            let valid = !upload_id.is_empty()
+                && upload_id.len() <= 64
+                && upload_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+            if !valid {
+                return Err(protocol_bad_argument(
+                    "X-Upload-Id 须为 1–64 个 [A-Za-z0-9_-]",
+                ));
+            }
+        }
+        let metadata =
+            tokio::fs::metadata(file_path)
+                .await
+                .map_err(|error| CoreError::Transport {
+                    kind: TransportKind::Http,
+                    message: format!("读取上传文件失败：{error}"),
+                    retryable: false,
+                })?;
+        if !metadata.is_file() {
+            return Err(CoreError::Transport {
+                kind: TransportKind::Http,
+                message: "上传路径不是普通文件".to_owned(),
+                retryable: false,
+            });
+        }
+        let total = metadata.len();
+        let mut request = HttpRequest::new(HttpMethod::Post, self.url("/attachments", &[]))
+            .with_header("X-File-Name", percent_encode_utf8(file_name))
+            .with_header("Content-Type", "application/octet-stream")
+            .with_header("Accept", "application/json")
+            .with_header("Content-Length", total.to_string())
+            .with_file_body(file_path.to_path_buf(), total);
+        if let Some(upload_id) = upload_id {
+            request = request.with_header("X-Upload-Id", upload_id);
+        }
+        let request = self.authorized(request)?;
+
+        let started = Instant::now();
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let last_activity_cb = Arc::clone(&last_activity);
+        let last_report = Arc::new(Mutex::new((Instant::now(), 0_u64)));
+        let last_report_cb = Arc::clone(&last_report);
+        // 首帧 0：UI 立即看到 0/total；末次 100% 仅表示请求体写完，不代表 Ready。
+        progress(0, total);
+        let on_progress = move |sent: u64, total_bytes: u64| {
+            *last_activity_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+            let mut last = last_report_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let percentage_step = total_bytes / 20;
+            let due = sent >= total_bytes
+                || sent.saturating_sub(last.1) >= percentage_step
+                || last.0.elapsed() >= Duration::from_millis(100);
+            if due {
+                *last = (Instant::now(), sent);
+                drop(last);
+                progress(sent, total_bytes);
+            }
+        };
+
+        let upload_future = self
+            .transport
+            .execute_upload_with_progress(request, &on_progress);
+        tokio::pin!(upload_future);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let now = Instant::now();
+            let total_elapsed = now.saturating_duration_since(started);
+            if total_elapsed >= UPLOAD_TOTAL_TIMEOUT {
+                return Err(upload_timeout_error(
+                    "上传超过总时限 30min（attachment-send contract §4.7）",
+                ));
+            }
+            let idle_elapsed = now.saturating_duration_since(
+                *last_activity
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if idle_elapsed >= UPLOAD_IDLE_TIMEOUT {
+                return Err(upload_timeout_error(
+                    "上传连续 60s 无进展（attachment-send contract §4.7）",
+                ));
+            }
+            let wait = UPLOAD_IDLE_TIMEOUT
+                .saturating_sub(idle_elapsed)
+                .min(UPLOAD_TOTAL_TIMEOUT.saturating_sub(total_elapsed));
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                response = &mut upload_future => {
+                    let response = response?;
+                    let response = ensure_success(response, ErrorMode::Api)?;
+                    // 末次进度：可能小文件在任何 tick 之前就完成；100% 仍只是 uploaded body。
+                    {
+                        let mut last = last_report
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if last.1 < total {
+                            *last = (Instant::now(), total);
+                            drop(last);
+                            progress(total, total);
+                        }
+                    }
+                    return decode_json::<UploadAttachmentResponse>(&response);
+                }
+                _ = tokio::time::sleep(wait) => {
+                    // 回到循环顶部重新检查 idle/total（progress 回调可刷新 last_activity）。
+                }
+            }
+        }
+    }
+
+    /// GET /attachments/usage：账号聊天附件配额用量（响应 usage 三字段）。
+    pub async fn get_attachment_usage(&self) -> Result<AttachmentUsage, CoreError> {
+        let request = self.authorized(
+            HttpRequest::new(HttpMethod::Get, self.url("/attachments/usage", &[]))
+                .with_header("Accept", "application/json"),
+        )?;
+        let response: AttachmentUsageResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(response.usage)
+    }
+
+    /// DELETE /attachments/{id}：取消 pending 上传（attached → 409 attachment_in_use）。
+    /// GET /attachments/cleanup-preview：只读预览清理分桶 + 最新 usage（app token）。
+    pub async fn attachment_cleanup_preview(&self) -> Result<AttachmentCleanupPreview, CoreError> {
+        let request = self.authorized(
+            HttpRequest::new(
+                HttpMethod::Get,
+                self.url("/attachments/cleanup-preview", &[]),
+            )
+            .with_header("Accept", "application/json"),
+        )?;
+        self.call(request, ErrorMode::Api).await
+    }
+
+    /// POST /attachments/cleanup：按 scope 清理 attached 附件并返回 removed + 最新 usage。
+    /// scope 由 Core 严格校验；此处只发送原样 token（不 trim/不改大小写）。
+    pub async fn cleanup_attachments(
+        &self,
+        scope: &str,
+    ) -> Result<AttachmentCleanupResult, CoreError> {
+        let body = AttachmentCleanupRequest {
+            scope: scope.to_owned(),
+        };
+        let request =
+            self.authorized(self.json_request(HttpMethod::Post, "/attachments/cleanup", &body)?)?;
+        self.call(request, ErrorMode::Api).await
+    }
+
+    pub async fn delete_attachment(&self, file_id: &str) -> Result<(), CoreError> {
+        let path = format!("/attachments/{}", path_segment(file_id, "attachmentId")?);
+        let request = self.authorized(
+            HttpRequest::new(HttpMethod::Delete, self.url(&path, &[]))
+                .with_header("Accept", "application/json"),
+        )?;
+        let _: AckResponse = self.call(request, ErrorMode::Api).await?;
+        Ok(())
     }
 
     /// `GET /attachments/{id}`（**只认 Authorization 头**；无 Range，草案 §9.1）。

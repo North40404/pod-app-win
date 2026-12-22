@@ -175,6 +175,12 @@ pub struct Message {
     pub client_msg_id: Option<String>,
     /// 服务端消息 id（结算后回填）。
     pub message_id: Option<String>,
+    /// H5 引用 pointer（原消息 messageId；无引用 None）；local 同 Transaction 写 reply_to_seq。
+    pub reply_to_id: Option<String>,
+    /// H5 引用目标 seq（主窗口/缓存命中/跳转用；legacy 可能 None）。
+    pub reply_to_seq: Option<i64>,
+    /// H5 host-only 引用块派生预览（由 quote::enrich_quotes 填充；不落库/不进协议）。
+    pub quote_preview: Option<crate::quote::QuotePreview>,
 }
 
 impl Message {
@@ -192,6 +198,9 @@ impl Message {
             delivery: DeliveryState::Synced,
             client_msg_id: None,
             message_id: None,
+            reply_to_id: None,
+            reply_to_seq: None,
+            quote_preview: None,
         }
     }
 
@@ -220,6 +229,9 @@ impl Message {
             delivery: DeliveryState::Pending,
             client_msg_id: None,
             message_id: None,
+            reply_to_id: None,
+            reply_to_seq: None,
+            quote_preview: None,
         }
     }
 }
@@ -232,6 +244,8 @@ pub enum ConversationKind {
     Normal,
     /// 本地合成、只读的「Pod系统」会话（不写服务端 conversations/messages）。
     PodSystem,
+    /// 群聊（协议 `Conversation.type == group`；成员/设置来自 Conversation.members/settings）。
+    Group,
 }
 
 /// 会话摘要（视图模型；默认模式下由 `pod-core` 本地库投射，演示模式为内存数据）。
@@ -251,11 +265,21 @@ pub struct Conversation {
     pub avatar: String,
     /// 消息窗口（默认模式为 core 本地库最新一页；演示模式为内存全量）。
     pub messages: Vec<Message>,
-    /// 会话种类（普通 / 本地合成「Pod系统」；后者标题蓝色、只读、不置顶）。
+    /// 会话种类（普通 / 本地合成「Pod系统」/ 群聊；群聊由协议 type=group 判定）。
     pub kind: ConversationKind,
-    /// 最后活动时间（毫秒；排序用）。普通会话取 `last_message_at.max(updated_at)`，
-    /// 「Pod系统」取最近一条通知时间；`0` = 未知/无活动（排在最后）。
+    /// 群成员快照（单一真源：`Conversation.members` 的展示投影；非群为空）。
+    pub members: Vec<pod_core::protocol::types::ConversationMember>,
+    /// 群设置快照（单一真源：`Conversation.settings` 的展示投影；非群为 `None`）。
+    pub settings: Option<pod_core::net::GroupSettings>,
+    /// 最后活动时间（毫秒；= core `last_message_at`，仅展示 +「Pod系统」单行插入时比较）。
+    /// **不是** host 排序权威：普通会话顺序完全来自 core `conversations` list；`0` = 无活动。
     pub sort_at_ms: i64,
+    /// H4 置顶 token：`None`=未置顶；`Some(pinned_at)`=置顶（core 已按 pinned 权威排序）。
+    /// Windows 只投影该值：用于 PodSystem 插入时找 unpinned 段起点；不得据此重排普通行。
+    pub pinned_at: Option<i64>,
+    /// H5 免打扰（=core conversations.muted；列表灰点/无红 + 聊天菜单/通知 gate 输入）。
+    /// PodSystem 恒 false（不提供免打扰）；该字段由 core 快照/pref 事件更新，host 不另存真值。
+    pub muted: bool,
 }
 
 impl Conversation {
@@ -332,7 +356,11 @@ pub fn conversations() -> Vec<Conversation> {
             updated_at: "16:05".to_owned(),
             avatar: "P".to_owned(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms: 0,
+            pinned_at: None,
+            muted: false,
             messages: vec![
                 Message::new(
                     Role::System,
@@ -381,7 +409,11 @@ pub fn conversations() -> Vec<Conversation> {
             updated_at: "昨天".to_owned(),
             avatar: "墨".to_owned(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms: 0,
+            pinned_at: None,
+            muted: false,
             messages: vec![
                 Message::new(Role::User, "我", "21:10", "帮我把开场那段改得更口语一点。")
                     .with_divider("昨天"),
@@ -401,7 +433,11 @@ pub fn conversations() -> Vec<Conversation> {
             updated_at: "昨天".to_owned(),
             avatar: "群".to_owned(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms: 0,
+            pinned_at: None,
+            muted: false,
             messages: vec![
                 Message::new(
                     Role::System,
@@ -433,7 +469,11 @@ pub fn conversations() -> Vec<Conversation> {
             updated_at: "周三".to_owned(),
             avatar: "本".to_owned(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms: 0,
+            pinned_at: None,
+            muted: false,
             messages: vec![
                 Message::new(Role::User, "我", "10:02", "把今天的会议要点整理一下。")
                     .with_divider("周三"),
@@ -453,7 +493,11 @@ pub fn conversations() -> Vec<Conversation> {
             updated_at: "12-10".to_owned(),
             avatar: "系".to_owned(),
             kind: ConversationKind::Normal,
+            members: Vec::new(),
+            settings: None,
             sort_at_ms: 0,
+            pinned_at: None,
+            muted: false,
             messages: vec![
                 Message::new(
                     Role::System,
@@ -504,7 +548,11 @@ fn perf_demo_conversation() -> Conversation {
         updated_at: "刚刚".to_owned(),
         avatar: "性".to_owned(),
         kind: ConversationKind::Normal,
+        members: Vec::new(),
+        settings: None,
         sort_at_ms: 0,
+        pinned_at: None,
+        muted: false,
         messages,
     }
 }

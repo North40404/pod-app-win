@@ -49,6 +49,7 @@
 
 mod a11y;
 mod app;
+mod attachment_send;
 mod attachments;
 mod cli;
 mod demo;
@@ -60,6 +61,7 @@ mod logging;
 mod net_runtime;
 mod platform;
 mod pod_system;
+mod quote;
 mod route;
 mod session;
 mod smoke;

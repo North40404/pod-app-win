@@ -6,7 +6,7 @@
 //! 启动时据此尝试**设备密钥挑战登录**（无密码、无 UI 阻塞）：
 //!
 //! ```text
-//! settings.json.session（accountId/deviceId/serverUrl/nickname）
+//! settings.json.session（accountId/deviceId/serverUrl/nickname/avatar）
 //!   + DPAPI 设备密钥文件（%LOCALAPPDATA%\Pod\rust\keys\<account>.bin）
 //!   → 自动登录（Core::login()：/auth/challenge → 设备密钥签名 → /auth/login）
 //!   → 失败/无密钥/DPAPI 不可用 → 回登录页并提示（会话记录按需清除）
@@ -35,7 +35,7 @@ pub const MEMORY_ONLY_NOTE: &str = "DPAPI 不可用：本次登录不会持久�
 
 /// 会话持久信息（`settings.json` v2 `session`；v1 文件无此字段 → `None`）。
 ///
-/// 只记录**可公开的会话元数据**（账号/设备/服务器/昵称），**不含 token 与设备私钥**；
+/// 只记录**可公开的会话元数据**（账号/设备/服务器/昵称/头像），**不含 token 与设备私钥**；
 /// 设备私钥只经 DPAPI 加密落盘（[`crate::keystore`]）。账号 v2 起不再有 username 字段。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,6 +48,8 @@ pub struct SessionRecord {
     pub server_url: String,
     /// 昵称（回填/设置页展示；可为空）。
     pub nickname: String,
+    /// 头像（服务端 AccountProfile.avatar 快照；空串 = 无）。
+    pub avatar: String,
 }
 
 impl SessionRecord {
@@ -59,12 +61,14 @@ impl SessionRecord {
         device_id: &str,
         server_url: &str,
         nickname: &str,
+        avatar: &str,
     ) -> Self {
         Self {
             account_id: account_id.trim().to_owned(),
             device_id: device_id.trim().to_owned(),
             server_url: server_url.trim().to_owned(),
             nickname: nickname.trim().to_owned(),
+            avatar: avatar.trim().to_owned(),
         }
     }
 
@@ -83,6 +87,7 @@ impl SessionRecord {
         self.device_id = self.device_id.trim().to_owned();
         self.server_url = self.server_url.trim().to_owned();
         self.nickname = self.nickname.trim().to_owned();
+        self.avatar = self.avatar.trim().to_owned();
         self.is_complete().then_some(self)
     }
 
@@ -212,7 +217,13 @@ mod tests {
     const ACCOUNT_2: &str = "acc0000000002";
 
     fn session() -> SessionRecord {
-        SessionRecord::from_fields(ACCOUNT, "d1", "http://127.0.0.1:8800", "新用户")
+        SessionRecord::from_fields(
+            ACCOUNT,
+            "d1",
+            "http://127.0.0.1:8800",
+            "新用户",
+            "https://cdn.example/a.png",
+        )
     }
 
     #[test]
@@ -221,6 +232,10 @@ mod tests {
         let json = serde_json::to_string(&record).expect("序列化");
         let decoded: SessionRecord = serde_json::from_str(&json).expect("反序列化");
         assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.avatar, "https://cdn.example/a.png",
+            "avatar 随 session 序列化往返"
+        );
         assert!(decoded.is_complete());
         assert!(decoded.account_label().contains(ACCOUNT));
         assert_eq!(decoded.auto_login_label(), "新用户");
@@ -229,6 +244,10 @@ mod tests {
         let partial: SessionRecord =
             serde_json::from_str(r#"{"account_id":"acc0000000009"}"#).expect("缺字段容忍");
         assert!(!partial.is_complete());
+        assert!(
+            partial.avatar.is_empty(),
+            "旧 session 无 avatar → serde(default) 空串"
+        );
         assert_eq!(partial.sanitized(), None);
         // 账号 v2：旧文件里的 username 字段被忽略（未知字段容忍，不再读取）。
         let legacy: SessionRecord = serde_json::from_str(
@@ -241,15 +260,22 @@ mod tests {
         );
 
         // 多余空白被清除；空昵称保持为空。
-        let messy = SessionRecord::from_fields(" acc0000000002 ", " d2 ", " http://x ", " ");
+        let messy = SessionRecord::from_fields(
+            " acc0000000002 ",
+            " d2 ",
+            " http://x ",
+            " ",
+            " https://cdn.example/a.png ",
+        );
         let clean = messy.sanitized().expect("字段齐全");
         assert_eq!(clean.account_id, ACCOUNT_2);
         assert_eq!(clean.server_url, "http://x");
         assert!(clean.nickname.is_empty());
+        assert_eq!(clean.avatar, "https://cdn.example/a.png");
         // 无昵称时账号摘要保留完整 accountId（设置页允许），自动登录名脱敏（登录页不展示完整 ID）。
         assert_eq!(clean.account_label(), ACCOUNT_2);
         assert_eq!(
-            SessionRecord::from_fields(ACCOUNT_2, "d2", "http://x", " ").auto_login_label(),
+            SessionRecord::from_fields(ACCOUNT_2, "d2", "http://x", " ", "").auto_login_label(),
             "acc0***"
         );
     }
@@ -344,7 +370,7 @@ mod tests {
             assert!(reason.contains("请登录或注册"), "{reason}");
         }
         // 字段不全的记录同样视为「没有会话」。
-        let partial = SessionRecord::from_fields("", "", "http://x", "");
+        let partial = SessionRecord::from_fields("", "", "http://x", "", "");
         assert!(matches!(
             plan_auto_login(Some(&partial), KeyProbe::Present),
             AutoLoginPlan::Skip {
@@ -368,7 +394,7 @@ mod tests {
         assert!(!should_attempt_auto_login(true, true, Some(&record)));
         // 无记录/字段不全。
         assert!(!should_attempt_auto_login(true, false, None));
-        let partial = SessionRecord::from_fields(ACCOUNT, "", "http://x", "");
+        let partial = SessionRecord::from_fields(ACCOUNT, "", "http://x", "", "");
         assert!(!should_attempt_auto_login(true, false, Some(&partial)));
     }
 }

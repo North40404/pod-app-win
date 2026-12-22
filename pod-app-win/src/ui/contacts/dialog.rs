@@ -20,6 +20,7 @@ use pod_core::runtime::{
 };
 
 use crate::theme::ThemeTokens;
+use crate::ui::avatar;
 use crate::ui::buttons::{self, ButtonKind, ButtonSize};
 use crate::ui::dialog::{ActionStyle, ModalFrame, error_label};
 
@@ -94,7 +95,8 @@ fn agent_name_field(
             "{count}/{AGENT_NAME_MAX_CHARS} 个字符（1–{AGENT_NAME_MAX_CHARS}）"
         ))
         .size(theme.font_small())
-        .color(if count > AGENT_NAME_MAX_CHARS || count == 0 {
+        // U-16：0 时仅是未输入，用 muted；仅超过上限才 warning（校验/错误语义不变）。
+        .color(if count > AGENT_NAME_MAX_CHARS {
             colors.warning
         } else {
             colors.muted
@@ -104,6 +106,8 @@ fn agent_name_field(
 }
 
 /// 可见性控件（R1：只有 `private` 有实际意义；`friends/group` 展示但置灰并注明 R2）。
+/// U-16：当前 `private` 以静态 muted 文本展示（不再用 disabled selectable chip）；
+/// 仅旧数据非 private 时才出现可点击的「私有」切换按钮（提交中禁用）。
 ///
 /// - `current`：弹窗当前选择（点「私有」会写回）；
 /// - `original`：打开弹窗时 agent 的可见性（说明「当前值」；编辑弹窗据此决定 PATCH 是否带
@@ -129,22 +133,26 @@ fn visibility_selector(
     );
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = theme.sizes.space_s;
-        let private_enabled =
-            allow_private_switch && !submitting && current != DEFAULT_AGENT_VISIBILITY;
-        let private = ui.add_enabled(
-            private_enabled,
-            egui::Button::selectable(
-                current == DEFAULT_AGENT_VISIBILITY,
-                RichText::new("私有").size(theme.font_small()),
-            ),
-        );
-        if private.clicked() {
-            *current = DEFAULT_AGENT_VISIBILITY.to_owned();
-            changed = true;
-        }
         if current == DEFAULT_AGENT_VISIBILITY {
-            private.on_disabled_hover_text("当前可见性：私有");
+            // U-16：当前 private 是纯只读信息，显示为静态 muted 文本（不再复用 disabled
+            // selectable 假按钮/选中 chip；下方仍有「仅自己可见。」说明）。
+            ui.label(
+                RichText::new("私有")
+                    .size(theme.font_small())
+                    .color(colors.muted),
+            );
         } else {
+            // 旧数据（friends/group，R1 只读之外）仍提供明确的「改为私有」动作；
+            // 只有这一个分支是按钮。提交中禁用时保留 disabled hover 说明。
+            let private_enabled = allow_private_switch && !submitting;
+            let private = ui.add_enabled(
+                private_enabled,
+                egui::Button::selectable(false, RichText::new("私有").size(theme.font_small())),
+            );
+            if private.clicked() {
+                *current = DEFAULT_AGENT_VISIBILITY.to_owned();
+                changed = true;
+            }
             private.on_disabled_hover_text("改为「私有」");
         }
     });
@@ -188,6 +196,7 @@ pub fn agent_create_dialog(
     let submitting = dialog.submitting;
     let outcome = ModalFrame::new("pod_agent_create_modal", "＋ 新建 Agent")
         .confirm_label(if submitting { "创建中…" } else { "创建" })
+        .confirm_style(ActionStyle::Accent)
         .confirm_enabled(!submitting && name_valid)
         .cancel_enabled(!submitting)
         .show(ctx, theme, |ui, _controls| {
@@ -254,6 +263,10 @@ pub struct AgentEditDialog {
     pub original_name: String,
     /// 名字输入（1–32；提交前 trim）。
     pub name: String,
+    /// 头像草稿（data URL 图片 / 空串清空；点保存才提交）。
+    pub avatar: String,
+    /// 打开弹窗时的头像（判断 PATCH 是否携带 avatar）。
+    pub original_avatar: String,
     /// 可见性（R1 只有 `private` 有实际意义；非 private 旧数据可改为 private）。
     pub visibility: String,
     /// 打开弹窗时的可见性（决定 PATCH 是否携带 `visibility`：未改动则不改）。
@@ -276,6 +289,8 @@ impl AgentEditDialog {
             agent_id: agent.agent_id.clone(),
             original_name: agent.name.clone(),
             name: agent.name.clone(),
+            avatar: agent.avatar.clone(),
+            original_avatar: agent.avatar.clone(),
             visibility: agent.visibility.clone(),
             original_visibility: agent.visibility.clone(),
             submitting: false,
@@ -286,20 +301,24 @@ impl AgentEditDialog {
     }
 }
 
-/// 编辑弹窗提交内容（纯函数，便于单测）：返回 `(name, visibility)`。
+/// 编辑弹窗提交内容（纯函数，便于单测）：返回 `(name, avatar, visibility)`。
 ///
 /// - 名字走与创建一致的本地校验（trim 后 1–32 码点、无控制字符）；
+/// - `avatar` **只在用户改动过时上送**（`Some("")` = 清空）；PATCH 的 `avatar=None` = 不改；
 /// - `visibility` **只在用户改动过时上送**（`Some` 必须是 R1 唯一取值 `private`）：
 ///   未改动 → `None`（PATCH 不带该字段，不误改旧数据；旧数据当前值可以是 friends/group）。
-pub fn agent_edit_payload(dialog: &AgentEditDialog) -> Result<(String, Option<String>), String> {
+pub fn agent_edit_payload(
+    dialog: &AgentEditDialog,
+) -> Result<(String, Option<String>, Option<String>), String> {
     let name = validate_agent_name_input(&dialog.name)?;
+    let avatar = (dialog.avatar != dialog.original_avatar).then(|| dialog.avatar.clone());
     if dialog.visibility == dialog.original_visibility {
-        return Ok((name, None));
+        return Ok((name, avatar, None));
     }
     if !R1_AGENT_VISIBILITIES.contains(&dialog.visibility.as_str()) {
         return Err(format!("当前版本仅支持私有可见性：{}", dialog.visibility));
     }
-    Ok((name, Some(dialog.visibility.clone())))
+    Ok((name, avatar, Some(dialog.visibility.clone())))
 }
 
 /// 编辑弹窗本帧动作（由 [`agent_edit_dialog`] 返回，绘制结束后应用到 app）。
@@ -313,6 +332,8 @@ pub enum AgentEditAction {
     ConfirmDelete,
     /// 在删除确认步骤点「取消」/ Esc → 返回编辑步骤（不删除）。
     CancelDelete,
+    /// 打开本地图片选择 → 圆形裁剪（由 app 的共用裁剪弹窗处理；确认后写回 avatar 草稿）。
+    PickAvatar,
     /// 取消/关闭弹窗。
     Cancel,
 }
@@ -338,6 +359,7 @@ pub fn agent_edit_dialog(
     let busy = submitting || deleting;
     let confirm_delete = dialog.confirm_delete;
     let mut requested_delete = false;
+    let mut requested_avatar = false;
 
     // 两个步骤共用 `ModalOutcome<bool>`：`content` = 编辑步骤名字输入框是否刚失焦（供 Enter 提交）。
     let outcome = if confirm_delete {
@@ -377,6 +399,7 @@ pub fn agent_edit_dialog(
     } else {
         ModalFrame::new("pod_agent_edit_modal", "编辑 Agent")
             .confirm_label(if submitting { "保存中…" } else { "保存" })
+            .confirm_style(ActionStyle::Accent)
             .confirm_enabled(!busy && name_valid)
             .cancel_enabled(!busy)
             .show(ctx, theme, |ui, _controls| {
@@ -388,6 +411,55 @@ pub fn agent_edit_dialog(
                     .size(theme.font_small())
                     .color(colors.muted),
                 );
+                ui.add_space(sizes.space_m);
+
+                // 自有 agent 头像：与本人资料共用裁剪弹窗；此处只改草稿，点保存才提交。
+                ui.horizontal(|ui| {
+                    let (avatar_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(sizes.avatar_size * 2.0),
+                        egui::Sense::hover(),
+                    );
+                    avatar::paint_avatar(
+                        ui,
+                        theme,
+                        avatar_rect,
+                        &avatar::initial(&dialog.name),
+                        &dialog.avatar,
+                    );
+                    ui.add_space(sizes.space_s);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("头像")
+                                .size(theme.font_body())
+                                .color(colors.text),
+                        );
+                        let pick = ui.add_enabled(
+                            !busy,
+                            buttons::button(
+                                theme,
+                                ButtonKind::Secondary,
+                                ButtonSize::Compact,
+                                "选择图片…",
+                            ),
+                        );
+                        if pick.clicked() {
+                            requested_avatar = true;
+                        }
+                        let clear = ui.add_enabled(
+                            !busy && !dialog.avatar.is_empty(),
+                            buttons::button(
+                                theme,
+                                ButtonKind::Secondary,
+                                ButtonSize::Compact,
+                                "清除头像",
+                            ),
+                        );
+                        if clear.clicked() {
+                            dialog.avatar.clear();
+                            dialog.error = None;
+                        }
+                    });
+                });
                 ui.add_space(sizes.space_m);
 
                 let name_response = agent_name_field(
@@ -453,6 +525,9 @@ pub fn agent_edit_dialog(
         }
         if !busy && outcome.content && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
             action = Some(AgentEditAction::Submit);
+        }
+        if requested_avatar {
+            action = Some(AgentEditAction::PickAvatar);
         }
         if requested_delete {
             action = Some(AgentEditAction::RequestDelete);

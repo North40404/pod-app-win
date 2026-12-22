@@ -144,8 +144,12 @@ pub(crate) fn get(
     raw.map(from_raw).transpose()
 }
 
-/// 会话列表：`hidden_at` 升序（可见会话 NULL 在前）、`last_message_at` 降序、
-/// `conversation_id` 升序（对齐 `idx_conv_order`；服务端列表排序由调用方再对齐）。
+/// 会话列表（唯一的本地排序 owner；对齐 `idx_conv_order`）：
+///
+/// 可见分区在前（`hidden_at` ASC/NULL first）→ 置顶组（`pinned_at` 非 NULL）在前 →
+/// `pinned_at` DESC → `last_message_at` DESC → `conversation_id` ASC（BINARY）。
+/// 隐藏分区同样以 `hidden_at` 为第一优先，pinned 只在同一 hidden_at 内生效。
+/// 旧数据 pinned_at 全 NULL 时退化为旧顺序；服务端列表顺序不参与本排序。
 pub(crate) fn list(
     conn: &Connection,
     include_hidden: bool,
@@ -160,7 +164,8 @@ pub(crate) fn list(
     let sql = format!(
         "SELECT {CONVERSATION_COLUMNS} FROM conversations \
          WHERE (?1 = 1 OR hidden_at IS NULL) \
-         ORDER BY hidden_at ASC, last_message_at DESC, conversation_id ASC \
+         ORDER BY hidden_at ASC, (pinned_at IS NOT NULL) DESC, pinned_at DESC, \
+                  last_message_at DESC, conversation_id ASC \
          LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -377,6 +382,33 @@ pub(crate) fn set_muted(
     Ok(())
 }
 
+/// 设置置顶 token（`None` = 取消置顶）；只改 `pinned_at`，不存在 → NotFound。
+pub(crate) fn set_pinned(
+    conn: &Connection,
+    conversation_id: &str,
+    pinned_at: Option<i64>,
+) -> Result<(), DbError> {
+    let changed = conn.execute(
+        "UPDATE conversations SET pinned_at = ?2 WHERE conversation_id = ?1",
+        params![conversation_id, pinned_at],
+    )?;
+    if changed == 0 {
+        return Err(DbError::NotFound {
+            entity: "conversations",
+        });
+    }
+    Ok(())
+}
+
+/// 全局最大置顶 token（包含 hidden 行，保证新 pin 仍是全局最大）。
+pub(crate) fn max_pinned_at(conn: &Connection) -> Result<Option<i64>, DbError> {
+    Ok(conn.query_row(
+        "SELECT MAX(pinned_at) FROM conversations WHERE pinned_at IS NOT NULL",
+        params![],
+        |row| row.get(0),
+    )?)
+}
+
 /// 更新本地可提供的最早连续 `seq`（回源后推进；core/02 §5）。
 pub(crate) fn set_local_floor_seq(
     conn: &Connection,
@@ -404,12 +436,13 @@ fn cursor_from_row(row: &Row<'_>) -> rusqlite::Result<Cursor> {
         reported_seq: row.get(2)?,
         peer_read_seq: row.get(3)?,
         recv_seq: row.get(4)?,
-        updated_at: row.get(5)?,
+        synced_seq: row.get(5)?,
+        updated_at: row.get(6)?,
     })
 }
 
 const CURSOR_COLUMNS: &str =
-    "conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, updated_at";
+    "conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, synced_seq, updated_at";
 
 /// 读取游标（无行返回 `None`）。
 pub(crate) fn cursor(conn: &Connection, conversation_id: &str) -> Result<Option<Cursor>, DbError> {
@@ -544,7 +577,9 @@ pub(crate) fn advance_recv_seq(
     seq: i64,
     now_ms: i64,
 ) -> Result<i64, DbError> {
-    let old_recv = cursor(conn, conversation_id)?.map_or(0, |item| item.recv_seq);
+    let old = cursor(conn, conversation_id)?;
+    let old_recv = old.as_ref().map_or(0, |item| item.recv_seq);
+    let old_synced = old.as_ref().map_or(0, |item| item.synced_seq);
     let mut recv_seq = old_recv;
     // 只有「恰好接上」才前进；循环吞掉本地已存在的后续连续 seq。
     let contiguous = seq > recv_seq && recv_seq.checked_add(1) == Some(seq);
@@ -562,14 +597,16 @@ pub(crate) fn advance_recv_seq(
             recv_seq = probe;
         }
     }
-    if recv_seq > old_recv {
+    let observed = old_synced.max(seq.max(0));
+    if recv_seq > old_recv || observed > old_synced {
         conn.execute(
-            "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, updated_at) \
-             VALUES (?1, 0, 0, 0, ?2, ?3) \
+            "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, synced_seq, updated_at) \
+             VALUES (?1, 0, 0, 0, ?2, ?3, ?4) \
              ON CONFLICT(conversation_id) DO UPDATE SET \
                  recv_seq = MAX(recv_seq, excluded.recv_seq), \
+                 synced_seq = MAX(synced_seq, excluded.synced_seq), \
                  updated_at = excluded.updated_at",
-            params![conversation_id, recv_seq, now_ms],
+            params![conversation_id, recv_seq, observed, now_ms],
         )?;
     }
     Ok(recv_seq)
@@ -597,14 +634,16 @@ pub(crate) fn clear_messages(conn: &Connection, conversation_id: &str) -> Result
     )?;
     // 无 cursor 行时也要建行，否则 COALESCE(recv_seq,0) 仍会把已清空区间当成缺口。
     conn.execute(
-        "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, updated_at) \
-         SELECT conversation_id, 0, 0, 0, ?2, updated_at FROM conversations \
+        "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, synced_seq, updated_at) \
+         SELECT conversation_id, 0, 0, 0, ?2, ?2, updated_at FROM conversations \
          WHERE conversation_id = ?1 \
          ON CONFLICT(conversation_id) DO UPDATE SET \
              recv_seq = MAX(recv_seq, excluded.recv_seq), \
+             synced_seq = MAX(synced_seq, excluded.synced_seq), \
              updated_at = MAX(updated_at, excluded.updated_at)",
         params![conversation_id, last_seq],
     )?;
+    super::window_state::mark_cleared(conn, conversation_id, super::now_ms())?;
     Ok(deleted)
 }
 
@@ -619,13 +658,15 @@ pub(crate) fn clear_all_messages(conn: &Connection) -> Result<usize, DbError> {
     )?;
     // 每个会话的 recv_seq 都推进到其 last_seq，避免 clear_all 后被 D-BF10 整段补回。
     conn.execute(
-        "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, updated_at) \
-         SELECT conversation_id, 0, 0, 0, last_seq, updated_at FROM conversations WHERE 1 = 1 \
+        "INSERT INTO cursors (conversation_id, read_seq, reported_seq, peer_read_seq, recv_seq, synced_seq, updated_at) \
+         SELECT conversation_id, 0, 0, 0, last_seq, last_seq, updated_at FROM conversations WHERE 1 = 1 \
          ON CONFLICT(conversation_id) DO UPDATE SET \
              recv_seq = MAX(recv_seq, excluded.recv_seq), \
+             synced_seq = MAX(synced_seq, excluded.synced_seq), \
              updated_at = MAX(updated_at, excluded.updated_at)",
         [],
     )?;
+    super::window_state::mark_cleared_all(conn, super::now_ms())?;
     Ok(deleted)
 }
 

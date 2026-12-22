@@ -32,11 +32,11 @@ pub enum DialogTitleStyle {
 /// 确认按钮样式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionStyle {
-    /// 默认控件视觉（普通确认）。
+    /// 默认 ghost 确认（Secondary：常态无边框透明底，hover 浅底；键盘 focus 才 focus ring）。
     Normal,
     /// 主操作：`accent_strong` 实心 + `on_accent` 文字（一次性找回码的「我已保存」）。
     Accent,
-    /// 危险操作：`danger` 实心 + `on_accent` 文字（清空本机数据）。
+    /// 危险操作：红字 ghost（`DangerConfirm`；hover 浅红底无红边；键盘 focus 红 focus ring，不再红底白字）。
     Danger,
 }
 
@@ -254,6 +254,8 @@ impl<'a> ModalFrame<'a> {
             );
             (content, buttons)
         });
+        // AccessKit：模态根节点（UiKind::Modal → Role::Dialog）的可读 name 取弹窗标题。
+        ctx.accesskit_node_builder(modal.response.id, |node| node.set_label(title.to_owned()));
         // 不可关闭弹窗（一次性找回码）：不调用 should_close（Esc 也不被本组件消费）。
         let closed = closable && modal.should_close();
         let (content, buttons) = modal.inner;
@@ -718,5 +720,48 @@ mod tests {
             });
             output.drop_without_applying_deltas();
         }
+    }
+    /// disabled 的 ghost 确认按钮不得丢 action_buttons 的共享组宽（task-24 回归）。
+    #[test]
+    fn action_buttons_confirm_disabled_keeps_shared_width() {
+        let ctx = egui::Context::default();
+        let theme = ThemeTokens::dark();
+        theme.apply(&ctx);
+        let confirm_label = "确认清空本机数据";
+        let cancel_label = "取消";
+        let expected =
+            buttons::group_size(&theme, ButtonSize::Regular, &[confirm_label, cancel_label]);
+        assert!(
+            expected.x > theme.dialog_button_size().x,
+            "回归场景必须使用大于默认 84 的共享组宽：{expected:?}"
+        );
+        let mut enabled_widths = Vec::new();
+        for enabled in [true, false] {
+            let (buttons, output) = test_support::run(&ctx, Vec::new(), |ui| {
+                action_buttons(
+                    ui,
+                    &theme,
+                    confirm_label,
+                    enabled,
+                    ActionStyle::Danger,
+                    Some((cancel_label, true)),
+                )
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(
+                buttons.confirm.enabled(),
+                enabled,
+                "confirm_enabled={enabled} 的可用性"
+            );
+            let cancel = buttons.cancel.expect("有取消按钮");
+            assert_eq!(buttons.confirm.rect.width(), cancel.rect.width());
+            assert_eq!(buttons.confirm.rect.width(), expected.x);
+            assert_eq!(buttons.confirm.rect.height(), expected.y);
+            enabled_widths.push(buttons.confirm.rect.width());
+        }
+        assert_eq!(
+            enabled_widths[0], enabled_widths[1],
+            "enabled/disabled 确认同宽"
+        );
     }
 }

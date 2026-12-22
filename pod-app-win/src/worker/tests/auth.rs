@@ -555,7 +555,8 @@ fn login_cancel_interrupts_in_flight_operation() {
 /// 会话记录 → 自动登录请求 → 会话记录：账号/设备/服务器/昵称保持不变（账号 v2 无 username）。
 #[test]
 fn auto_login_request_roundtrips_session_metadata() {
-    let record = SessionRecord::from_fields(ACCOUNT_ID, "d1", "http://127.0.0.1:8800", "新用户");
+    let record =
+        SessionRecord::from_fields(ACCOUNT_ID, "d1", "http://127.0.0.1:8800", "新用户", "");
     let request = AutoLoginRequest::from_session(&record);
     assert_eq!(request.account_id, ACCOUNT_ID);
     assert_eq!(request.device_id, "d1");
@@ -895,4 +896,25 @@ fn prepare_auth_is_shared_by_login_and_recover_entries() {
             "{label}: 准备流程不应失败"
         );
     }
+}
+
+/// 桌面 AuthInfo 补 avatar：登录/注册/找回同一映射携带 AccountProfile.avatar。
+#[test]
+fn auth_info_from_session_carries_avatar() {
+    let session = pod_core::net::SessionInfo {
+        account_id: ACCOUNT_ID.to_owned(),
+        device_id: "d1".to_owned(),
+        role: pod_core::protocol::types::Role::App,
+        account: pod_core::net::AccountProfile {
+            account_id: ACCOUNT_ID.to_owned(),
+            nickname: "头像用户".to_owned(),
+            avatar: "data:image/png;base64,AAAA".to_owned(),
+            created_at: 1,
+        },
+        server_time: 1,
+    };
+    let info = auth_info_from_session(session);
+    assert_eq!(info.nickname, "头像用户");
+    assert_eq!(info.avatar, "data:image/png;base64,AAAA");
+    assert_eq!(info.account_id, ACCOUNT_ID);
 }

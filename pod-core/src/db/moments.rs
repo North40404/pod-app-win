@@ -289,7 +289,7 @@ mod tests {
     fn schema_v2_creates_moments_table_and_isolates_accounts() {
         let mut db = memory_db();
         assert_eq!(db.schema_version(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 5);
 
         // 空空间：空页、无更多。
         let page = db.moment_page("acc0000000001", None, 10).expect("空页");
@@ -521,12 +521,21 @@ mod tests {
             conn.execute_batch(
                 "DROP TABLE moments; \
                  DELETE FROM schema_migrations WHERE version = 2; \
+                 DROP TABLE window_state; \
+                 ALTER TABLE cursors DROP COLUMN synced_seq; \
+                 DELETE FROM schema_migrations WHERE version = 3; \
+                 DROP INDEX idx_msg_message_id_conv; \
+                 ALTER TABLE messages DROP COLUMN reply_to_seq; \
+                 ALTER TABLE outbox DROP COLUMN reply_to_seq; \
+                 DELETE FROM schema_migrations WHERE version = 4; \
+                 DELETE FROM schema_migrations WHERE version = 5; \
                  PRAGMA user_version = 1;",
             )
             .expect("降级到 v1");
         }
         let mut db = LocalDb::open(&dir.path).expect("v1 → v2 升级打开");
-        assert_eq!(db.schema_version(), 2);
+        assert_eq!(db.schema_version(), SCHEMA_VERSION);
+        assert_eq!(db.schema_version(), 5);
         let moment = db
             .moment_insert(&moment_input("acc0000000001", "升级后可写", AT_MS))
             .expect("升级后插入");

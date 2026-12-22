@@ -58,6 +58,7 @@ fn optimistic(row_id: LocalRowId, client_msg_id: &str, at_ms: i64) -> Message {
         Vec::new(),
         Vec::new(),
         None,
+        None,
         at_ms,
     )
 }
@@ -133,10 +134,10 @@ fn dto_mapping_roundtrip() {
     assert!(message.is_confirmed());
     assert_eq!(message.validate(), Ok(()));
 
-    let back = message.to_dto(Some(110)).expect("confirmed row");
+    let back = message.to_dto().expect("confirmed row");
     assert_eq!(back, dto);
     // 乐观行不能转 DTO。
-    assert!(optimistic(1, "cmid-1", 1).to_dto(None).is_none());
+    assert!(optimistic(1, "cmid-1", 1).to_dto().is_none());
 }
 
 #[test]

@@ -31,7 +31,7 @@ zeroize = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 # 同步引擎（core/02 §6，选型 D-C2-6）：SSE 客户端与取消/超时/退避原语。
 # tokio 只提供原语，**不在库内创建 runtime**（core/01 §5：宿主自持 runtime）。
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "io-util"] }
 # SSE 传输：rustls（不用 OpenSSL，便于 Windows/Android 交叉编译）+ stream 手写解帧。
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 # 字节流处理：`bytes_stream()` 的 chunk 类型 + `StreamExt` 驱动。

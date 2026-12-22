@@ -1865,6 +1865,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2815,9 +2817,11 @@ dependencies = [
 name = "pod-app-win"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "directories",
  "eframe",
  "egui",
+ "image",
  "notify-rust",
  "png",
  "pod-core",

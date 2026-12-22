@@ -19,6 +19,20 @@ use crate::demo::{ConversationId, Message};
 
 /// 上滑加载更早时的每页条数（草案 §4.5 默认 50；≤ core `MAX_QUERY_LIMIT` 200）。
 pub const HISTORY_PAGE_LIMIT: u32 = 50;
+/// 远端（服务端）更早历史状态（与本地 `has_more` 独立）。
+///
+/// - `Unknown`：本地已无更早，但还没发过显式远端请求（用户上滑到时才请求）；
+/// - `HasMore`：最近一次远端页返回 `server_has_more=true`（下次用户上滑可继续）；
+/// - `Failed`：最近一次远端请求失败（保留锚点，用户再次上滑可重试）；
+/// - `Exhausted`：服务端明确无更多（或返回空页/无进展），不再请求。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteOlderState {
+    #[default]
+    Unknown,
+    HasMore,
+    Failed,
+    Exhausted,
+}
 
 /// 单会话的历史分页状态。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +43,13 @@ pub struct ConversationHistory {
     pub in_flight: Option<i64>,
     /// 当前窗口最小已确认 `seq`（`0` = 还没有已确认消息，不能前插）。
     pub oldest_seq: i64,
+    /// 远端（服务端）更早历史状态；只在本地 `has_more=false` 后生效。
+    pub remote_state: RemoteOlderState,
+    /// 当前在途请求是否为显式远端 `load_older_messages`（`false` = 本地 `messages_before`）。
+    pub in_flight_remote: bool,
+    /// U-15：当前快照是否来自 warm-start 尚未完成的空本地窗口（`last_seq>0`）。
+    /// `true` 时不得把空 messages 当作 loaded-empty；warm 成功后重发 Messages 会清为 false。
+    pub warm_pending: bool,
 }
 
 impl ConversationHistory {
@@ -36,6 +57,18 @@ impl ConversationHistory {
     #[must_use]
     pub const fn loading(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// 本地已无更早时，是否允许发显式远端 `load_older_messages`（未知/有更多/可重试）。
+    #[must_use]
+    pub fn remote_available(&self) -> bool {
+        !self.has_more && self.oldest_seq > 0 && self.remote_state != RemoteOlderState::Exhausted
+    }
+
+    /// 是否还有任一来源的更早历史（UI「上滑加载更早」提示用）。
+    #[must_use]
+    pub fn can_load_older(&self) -> bool {
+        self.has_more || self.remote_available()
     }
 }
 
@@ -57,6 +90,16 @@ pub struct PageApply {
     pub has_more: bool,
 }
 
+/// 从窗口最小已确认 `seq` 与已记录锚点取较小正数作为 `beforeSeq`。
+fn older_anchor(state: &ConversationHistory, oldest_seq: i64) -> Option<i64> {
+    match (oldest_seq, state.oldest_seq) {
+        (left, right) if left > 0 && right > 0 => Some(left.min(right)),
+        (left, _) if left > 0 => Some(left),
+        (_, right) if right > 0 => Some(right),
+        _ => None,
+    }
+}
+
 /// 历史分页协调器（UI 侧；每会话一条 [`ConversationHistory`]）。
 #[derive(Clone, Debug, Default)]
 pub struct HistoryPager {
@@ -73,12 +116,27 @@ impl HistoryPager {
     /// 装载最新窗口后重置某会话：`oldest_seq` = 窗口最小已确认 `seq`，
     /// `has_more` = 本地是否还有更早（来自 `WorkerEvent::Messages`）。
     pub fn reset(&mut self, conversation_id: ConversationId, oldest_seq: i64, has_more: bool) {
+        self.reset_with_warm_pending(conversation_id, oldest_seq, has_more, false);
+    }
+
+    /// U-15：同 [`Self::reset`]，但显式标记本次快照是否只是 warm-pending 的空窗口。
+    /// worker 的 `Messages` 若来自未 warm 的本地库（`warm_pending=true`），不得当 loaded-empty。
+    pub fn reset_with_warm_pending(
+        &mut self,
+        conversation_id: ConversationId,
+        oldest_seq: i64,
+        has_more: bool,
+        warm_pending: bool,
+    ) {
         self.states.insert(
             conversation_id,
             ConversationHistory {
                 has_more,
                 in_flight: None,
                 oldest_seq: oldest_seq.max(0),
+                remote_state: RemoteOlderState::Unknown,
+                in_flight_remote: false,
+                warm_pending,
             },
         );
     }
@@ -112,13 +170,34 @@ impl HistoryPager {
         if !state.has_more || state.in_flight.is_some() {
             return None;
         }
-        let before_seq = match (oldest_seq, state.oldest_seq) {
-            (left, right) if left > 0 && right > 0 => left.min(right),
-            (left, _) if left > 0 => left,
-            (_, right) if right > 0 => right,
-            _ => return None,
-        };
+        let before_seq = older_anchor(state, oldest_seq)?;
         state.in_flight = Some(before_seq);
+        state.in_flight_remote = false;
+        Some(EarlierRequest {
+            before_seq,
+            limit: HISTORY_PAGE_LIMIT,
+        })
+    }
+
+    /// 本地已无更早（`has_more=false`）时，申请一次**显式远端** `load_older_messages`。
+    ///
+    /// 与 [`Self::request`] 使用同一每会话在途去重键；不自动由 worker 发起。只有用户
+    /// 上滑、本地本地页耗尽后宿主才调用；`Exhausted` 后不再请求，失败后保留锚点可重试。
+    pub fn request_remote(
+        &mut self,
+        conversation_id: ConversationId,
+        oldest_seq: i64,
+    ) -> Option<EarlierRequest> {
+        let state = self.states.get_mut(&conversation_id)?;
+        if state.has_more
+            || state.in_flight.is_some()
+            || state.remote_state == RemoteOlderState::Exhausted
+        {
+            return None;
+        }
+        let before_seq = older_anchor(state, oldest_seq)?;
+        state.in_flight = Some(before_seq);
+        state.in_flight_remote = true;
         Some(EarlierRequest {
             before_seq,
             limit: HISTORY_PAGE_LIMIT,
@@ -146,6 +225,7 @@ impl HistoryPager {
         };
         if state.in_flight == Some(requested_before) {
             state.in_flight = None;
+            state.in_flight_remote = false;
         }
         let prepended =
             page_len > 0 && head_seq.is_some_and(|head| head > 0 && head < requested_before);
@@ -165,6 +245,66 @@ impl HistoryPager {
             && state.in_flight == Some(requested_before)
         {
             state.in_flight = None;
+            state.in_flight_remote = false;
+        }
+    }
+
+    /// 显式远端更早一页成功：仅当回应匹配在途远端请求时清在途并更新状态。
+    ///
+    /// 不修改本地 `has_more`（本地是否还有更早由本地分页决定）；返回值的 `has_more`
+    /// 表示合并后是否还有任一来源的更早历史。空页/重复页/`server_has_more=false` 收敛为
+    /// `Exhausted`，避免同一锚点反复请求；`head_seq` 来自 core 的远端结果，更新窗口锚点。
+    pub fn apply_remote_page(
+        &mut self,
+        conversation_id: ConversationId,
+        requested_before: i64,
+        head_seq: Option<i64>,
+        page_len: usize,
+        server_has_more: bool,
+    ) -> PageApply {
+        let Some(state) = self.states.get_mut(&conversation_id) else {
+            return PageApply {
+                prepended: false,
+                has_more: false,
+            };
+        };
+        if state.in_flight != Some(requested_before) || !state.in_flight_remote {
+            return PageApply {
+                prepended: false,
+                has_more: state.can_load_older(),
+            };
+        }
+        state.in_flight = None;
+        state.in_flight_remote = false;
+        let prepended =
+            page_len > 0 && head_seq.is_some_and(|head| head > 0 && head < requested_before);
+        if prepended && let Some(head) = head_seq {
+            state.oldest_seq = if state.oldest_seq > 0 {
+                state.oldest_seq.min(head)
+            } else {
+                head
+            };
+        }
+        state.remote_state = if server_has_more && prepended {
+            RemoteOlderState::HasMore
+        } else {
+            RemoteOlderState::Exhausted
+        };
+        PageApply {
+            prepended,
+            has_more: state.can_load_older(),
+        }
+    }
+
+    /// 显式远端更早一页失败：只清匹配在途，标 `Failed`（保留锚点，用户再次上滑可重试）。
+    pub fn fail_remote(&mut self, conversation_id: ConversationId, requested_before: i64) {
+        if let Some(state) = self.states.get_mut(&conversation_id)
+            && state.in_flight == Some(requested_before)
+            && state.in_flight_remote
+        {
+            state.in_flight = None;
+            state.in_flight_remote = false;
+            state.remote_state = RemoteOlderState::Failed;
         }
     }
 
@@ -253,6 +393,9 @@ mod tests {
             delivery: DeliveryState::Synced,
             client_msg_id: None,
             message_id: (seq > 0).then(|| format!("m{seq}")),
+            reply_to_id: None,
+            reply_to_seq: None,
+            quote_preview: None,
         }
     }
 
@@ -381,5 +524,97 @@ mod tests {
         pager.clear();
         assert!(pager.state(2).is_none());
         assert!(!has_more(&pager, 2) && !loading(&pager, 2));
+    }
+
+    #[test]
+    fn explicit_remote_older_is_used_after_local_exhausted_with_retry_and_exhausted() {
+        let mut pager = HistoryPager::new();
+        pager.reset(1, 100, true);
+        let local = pager.request(1, 100).expect("本地在途");
+        assert_eq!(local.before_seq, 100);
+        assert_eq!(
+            pager.request_remote(1, 100),
+            None,
+            "本地还有更早时不得走远端"
+        );
+        let applied = pager.apply_page(1, 100, Some(60), 40, false);
+        assert!(applied.prepended);
+        assert!(!applied.has_more, "本地页 has_more 保持本地语义");
+        let state = pager.state(1).unwrap();
+        assert!(!state.has_more);
+        assert!(state.remote_available(), "本地耗尽后可显式远端回源");
+        assert!(state.can_load_older());
+
+        let remote = pager.request_remote(1, 60).expect("远端请求");
+        assert_eq!(remote.limit, HISTORY_PAGE_LIMIT);
+        assert!(loading(&pager, 1));
+        assert_eq!(pager.request_remote(1, 60), None, "远端同会话在途去重");
+        assert_eq!(pager.request(1, 60), None, "本地已耗尽不再走本地");
+
+        let apply = pager.apply_remote_page(1, 60, Some(30), 30, true);
+        assert!(apply.prepended);
+        assert!(apply.has_more, "服务端 has_more=true 时还可继续回源");
+        let state = pager.state(1).unwrap();
+        assert_eq!(state.oldest_seq, 30);
+        assert_eq!(state.remote_state, RemoteOlderState::HasMore);
+        assert!(!loading(&pager, 1));
+
+        let retry = pager.request_remote(1, 30).expect("下一远端页");
+        assert_eq!(retry.before_seq, 30);
+        pager.fail_remote(1, 30);
+        assert!(!loading(&pager, 1));
+        assert_eq!(
+            pager.state(1).unwrap().remote_state,
+            RemoteOlderState::Failed
+        );
+        assert!(
+            pager.state(1).unwrap().remote_available(),
+            "失败可再次上滑重试"
+        );
+        let retry = pager.request_remote(1, 30).expect("远端失败后可重试");
+        assert_eq!(retry.before_seq, 30);
+        let done = pager.apply_remote_page(1, 30, None, 0, true);
+        assert!(!done.prepended);
+        assert!(
+            !done.has_more,
+            "空页即使 server has_more=true 也收敛，避免循环"
+        );
+        assert_eq!(
+            pager.state(1).unwrap().remote_state,
+            RemoteOlderState::Exhausted
+        );
+        assert_eq!(pager.request_remote(1, 30), None, "exhausted 后不再请求");
+    }
+
+    #[test]
+    fn stale_remote_result_does_not_clear_newer_request() {
+        let mut pager = HistoryPager::new();
+        pager.reset(2, 20, false);
+        assert!(pager.state(2).unwrap().remote_available());
+        assert_eq!(
+            pager.request_remote(2, 20).map(|req| req.before_seq),
+            Some(20)
+        );
+        let stale = pager.apply_remote_page(2, 19, Some(10), 10, true);
+        assert!(!stale.prepended);
+        assert!(loading(&pager, 2), "锚点不匹配的回包不得清在途");
+        let applied = pager.apply_remote_page(2, 20, Some(10), 10, true);
+        assert!(applied.prepended);
+        assert_eq!(pager.state(2).unwrap().oldest_seq, 10);
+    }
+
+    #[test]
+    fn reset_with_warm_pending_keeps_loading_flag_until_real_window_reset() {
+        let mut pager = HistoryPager::new();
+        pager.reset_with_warm_pending(5, 0, false, true);
+        let pending = pager.state(5).expect("warm-pending history state");
+        assert!(pending.warm_pending, "warm-pending 快照必须显式标记");
+        assert!(
+            !pending.loading(),
+            "loading() 仅表示在途更早页，不能替代 loaded 证据"
+        );
+        // warm 成功/清空走普通 reset，清掉 warm_pending 并成为 loaded-empty。
+        pager.reset(5, 0, false);
+        assert!(!pager.state(5).unwrap().warm_pending);
     }
 }

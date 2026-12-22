@@ -76,6 +76,44 @@ fn new_conversation(db: &mut LocalDb, conversation_id: &str) {
     .expect("会话 upsert 失败");
 }
 
+/// H4 测试专用：直接设置排序 key（生产暂无 pin setter；排序-only 仅消费 pinned_at）。
+fn seed_order_row(
+    db: &mut LocalDb,
+    conversation_id: &str,
+    last_message_at: i64,
+    pinned_at: Option<i64>,
+    hidden_at: Option<i64>,
+) {
+    new_conversation(db, conversation_id);
+    db.write(|conn| {
+        conn.execute(
+            "UPDATE conversations SET last_message_at = ?2, pinned_at = ?3, hidden_at = ?4 \
+             WHERE conversation_id = ?1",
+            params![conversation_id, last_message_at, pinned_at, hidden_at],
+        )?;
+        Ok(())
+    })
+    .expect("设置测试排序 key 失败");
+}
+
+fn set_pinned_for_test(db: &mut LocalDb, conversation_id: &str, pinned_at: Option<i64>) {
+    db.write(|conn| {
+        conn.execute(
+            "UPDATE conversations SET pinned_at = ?2 WHERE conversation_id = ?1",
+            params![conversation_id, pinned_at],
+        )?;
+        Ok(())
+    })
+    .expect("设置测试 pinned_at 失败");
+}
+
+fn ids_of(conversations: &[Conversation]) -> Vec<&str> {
+    conversations
+        .iter()
+        .map(|conversation| conversation.conversation_id.as_str())
+        .collect()
+}
+
 fn insert_row(
     db: &mut LocalDb,
     conversation_id: &str,
@@ -182,11 +220,14 @@ fn migration_creates_full_schema_and_is_idempotent() {
         })
         .expect("查询 schema 失败");
     assert_eq!(
-        tables, 11,
-        "10 张业务表（含 v2 的 moments）+ schema_migrations"
+        tables, 12,
+        "11 张业务表（含 v2 moments + v3 window_state）+ schema_migrations"
     );
-    assert_eq!(indexes, 13, "0001 的 11 个索引 + 0002 的 2 个动态索引");
-    assert_eq!(migrations, 2);
+    assert_eq!(
+        indexes, 15,
+        "0001 的 11 个索引 + 0002 的 2 个动态索引 + 0003 window_state 索引 + 0004 重建 idx_conv_order + 0005 idx_msg_message_id_conv"
+    );
+    assert_eq!(migrations, 5);
     drop(db);
 
     // 二次打开：不重复执行迁移。
@@ -478,6 +519,296 @@ fn conversation_list_orders_and_hides() {
     let all = db.list_conversations(true, 10).expect("列全部会话失败");
     assert_eq!(all.len(), 3);
     assert_eq!(all.last().expect("最后一行").conversation_id, "c3");
+}
+
+#[test]
+fn conversation_list_orders_pinned_groups_hidden_and_ties() {
+    let mut db = memory_db();
+    // visible: pinned group first (pinned_at DESC), then unpinned (last_message_at DESC, id ASC).
+    seed_order_row(&mut db, "c1", 900, None, None);
+    seed_order_row(&mut db, "c2", 500, None, None);
+    seed_order_row(&mut db, "c3", 500, None, None);
+    seed_order_row(&mut db, "c4", 0, None, None);
+    seed_order_row(&mut db, "c5", 100, Some(200), None);
+    seed_order_row(&mut db, "c6", 500, Some(100), None);
+    seed_order_row(&mut db, "c7", 0, Some(150), None);
+    seed_order_row(&mut db, "c8", 400, Some(150), None);
+    seed_order_row(&mut db, "c9", 400, Some(150), None);
+    seed_order_row(&mut db, "c10", 400, Some(150), None);
+    // hidden: hidden_at ASC is first; within equal hidden_at the same pinned key applies.
+    seed_order_row(&mut db, "h1", 1000, Some(300), Some(500));
+    seed_order_row(&mut db, "h2", 2000, None, Some(400));
+    seed_order_row(&mut db, "h3", 900, Some(50), Some(500));
+    seed_order_row(&mut db, "h4", 1500, None, Some(500));
+
+    let visible = db.list_conversations(false, 200).expect("列可见会话失败");
+    assert_eq!(
+        ids_of(&visible),
+        vec!["c5", "c10", "c8", "c9", "c7", "c6", "c1", "c2", "c3", "c4"],
+        "pinned_at DESC before last_message_at; pinned_at ties use last_message_at DESC then id ASC; pinned without messages stays pinned"
+    );
+    assert!(visible.iter().all(|row| row.hidden_at.is_none()));
+
+    let all = db.list_conversations(true, 200).expect("列全部会话失败");
+    assert_eq!(
+        ids_of(&all),
+        vec![
+            "c5", "c10", "c8", "c9", "c7", "c6", "c1", "c2", "c3", "c4", "h2", "h1", "h3", "h4"
+        ],
+        "hidden_at first: visible block before hidden; hidden pinned cannot cross visible rows"
+    );
+    assert_eq!(all.len(), 14);
+
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 1).expect("limit 1")),
+        vec!["c5"]
+    );
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 3).expect("limit 3")),
+        vec!["c5", "c10", "c8"]
+    );
+    assert_eq!(
+        ids_of(&db.list_conversations(true, 2).expect("limit 2 all")),
+        vec!["c5", "c10"],
+        "include_hidden limit still takes the visible prefix first"
+    );
+    let limit_12 = db.list_conversations(true, 12).expect("limit 12 all");
+    assert_eq!(
+        ids_of(&limit_12),
+        vec![
+            "c5", "c10", "c8", "c9", "c7", "c6", "c1", "c2", "c3", "c4", "h2", "h1"
+        ]
+    );
+}
+
+#[test]
+fn pinned_order_is_stable_under_messages_and_hide_round_trip() {
+    let mut db = memory_db();
+    seed_order_row(&mut db, "c1", 500, Some(100), None);
+    seed_order_row(&mut db, "c2", 100, Some(200), None);
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c2", "c1"]
+    );
+
+    // A newer message only changes last_message_at; the pinned_at order stays stable.
+    seed_message(
+        &mut db,
+        "c1",
+        1,
+        account_sender("acc0000000002"),
+        "new",
+        false,
+    );
+    let c1 = db.get_conversation("c1").expect("get c1").expect("c1");
+    assert_eq!(c1.pinned_at, Some(100));
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c2", "c1"],
+        "new message must not change pinned group order"
+    );
+
+    // Unpin both returns to unpinned order by last_message_at; re-pin with a larger token returns first.
+    set_pinned_for_test(&mut db, "c1", None);
+    set_pinned_for_test(&mut db, "c2", None);
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c1", "c2"]
+    );
+    set_pinned_for_test(&mut db, "c1", Some(300));
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c1", "c2"]
+    );
+
+    // hide keeps pinned_at; unhide restores the pinned group (hidden rows never leak to visible).
+    db.set_conversation_hidden("c1", Some(4_000))
+        .expect("hide c1");
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c2"]
+    );
+    assert_eq!(
+        ids_of(&db.list_conversations(true, 10).expect("list all")),
+        vec!["c2", "c1"]
+    );
+    assert_eq!(
+        db.get_conversation("c1")
+            .expect("get c1")
+            .expect("c1")
+            .pinned_at,
+        Some(300),
+        "hide must not clear pinned_at"
+    );
+    db.set_conversation_hidden("c1", None).expect("unhide c1");
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c1", "c2"]
+    );
+
+    // A new tail message auto-unhides and returns to the pinned group with its original token.
+    db.set_conversation_hidden("c1", Some(5_000))
+        .expect("hide c1 again");
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c2"]
+    );
+    seed_message(
+        &mut db,
+        "c1",
+        2,
+        account_sender("acc0000000002"),
+        "again",
+        false,
+    );
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list")),
+        vec!["c1", "c2"]
+    );
+    assert_eq!(
+        db.get_conversation("c1")
+            .expect("get c1")
+            .expect("c1")
+            .pinned_at,
+        Some(300)
+    );
+}
+
+#[test]
+fn pinned_at_survives_upsert_local_updates_and_reopen() {
+    let dir = TestDir::new("pinned-persist");
+    let path = dir.db_path();
+    {
+        let mut db = LocalDb::open(&path).expect("open pinned persistence db");
+        seed_order_row(&mut db, "c1", 100, Some(777), None);
+        seed_order_row(&mut db, "c2", 900, None, None);
+
+        let mut upsert = ConversationUpsert::new("c1", ConversationType::DmAgent);
+        upsert.title = "renamed".to_owned();
+        upsert.last_seq = 3;
+        upsert.updated_at = 9_999;
+        db.upsert_conversation(&upsert).expect("upsert c1");
+        db.set_conversation_muted("c1", true).expect("mute c1");
+        db.set_conversation_unread("c1", 5).expect("unread c1");
+        db.set_conversation_draft("c1", "draft", 8_000)
+            .expect("draft c1");
+        db.set_conversation_hidden("c1", Some(7_000))
+            .expect("hide c1");
+        db.set_conversation_hidden("c1", None).expect("unhide c1");
+
+        let c1 = db.get_conversation("c1").expect("get c1").expect("c1");
+        assert_eq!(
+            c1.pinned_at,
+            Some(777),
+            "local metadata writes must not clear pin"
+        );
+        assert_eq!(
+            ids_of(&db.list_conversations(false, 10).expect("list")),
+            vec!["c1", "c2"]
+        );
+    }
+
+    let db = LocalDb::open(&path).expect("reopen pinned persistence db");
+    let c1 = db.get_conversation("c1").expect("get c1").expect("c1");
+    assert_eq!(c1.pinned_at, Some(777), "pinned_at persists across reopen");
+    assert_eq!(
+        ids_of(&db.list_conversations(false, 10).expect("list after reopen")),
+        vec!["c1", "c2"]
+    );
+}
+
+#[test]
+fn pinned_order_migration_v3_to_v5_preserves_rows_and_rebuilds_index() {
+    let dir = TestDir::new("pinned-migration");
+    let path = dir.db_path();
+    {
+        let mut db = LocalDb::open(&path).expect("create v4 db");
+        seed_order_row(&mut db, "c1", 100, Some(50), None);
+        seed_order_row(&mut db, "c2", 900, None, None);
+        seed_order_row(&mut db, "c3", 300, Some(300), None);
+    }
+    {
+        let conn = Connection::open(&path).expect("direct connection");
+        conn.execute_batch(
+            "DROP INDEX idx_conv_order; \
+             CREATE INDEX idx_conv_order ON conversations (hidden_at, last_message_at DESC); \
+             DROP INDEX idx_msg_message_id_conv; \
+             ALTER TABLE messages DROP COLUMN reply_to_seq; \
+             ALTER TABLE outbox DROP COLUMN reply_to_seq; \
+             DELETE FROM schema_migrations WHERE version = 4; \
+             DELETE FROM schema_migrations WHERE version = 5; \
+             PRAGMA user_version = 3;",
+        )
+        .expect("simulate v3 database with pinned rows");
+    }
+
+    let db = LocalDb::open(&path).expect("v3 -> v5 migration");
+    assert_eq!(db.schema_version(), SCHEMA_VERSION);
+    assert_eq!(db.schema_version(), 5);
+    assert_eq!(
+        ids_of(
+            &db.list_conversations(false, 10)
+                .expect("list after migration")
+        ),
+        vec!["c3", "c1", "c2"]
+    );
+    let c1 = db.get_conversation("c1").expect("get c1").expect("c1");
+    assert_eq!(c1.pinned_at, Some(50));
+    assert_eq!(c1.last_message_at, 100);
+
+    let index_sql: String = db
+        .read(|conn| {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_conv_order'",
+                params![],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)
+        })
+        .expect("read idx_conv_order sql");
+    let lower = index_sql.to_lowercase();
+    assert!(
+        lower.contains("pinned_at is not null"),
+        "index sql: {index_sql}"
+    );
+    assert!(lower.contains("pinned_at desc"), "index sql: {index_sql}");
+    assert!(
+        lower.contains("last_message_at desc"),
+        "index sql: {index_sql}"
+    );
+    assert!(
+        lower.contains("conversation_id asc"),
+        "index sql: {index_sql}"
+    );
+
+    let plan = db
+        .read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT conversation_id FROM conversations \
+                     WHERE (?1 = 1 OR hidden_at IS NULL) \
+                     ORDER BY hidden_at ASC, (pinned_at IS NOT NULL) DESC, pinned_at DESC, \
+                              last_message_at DESC, conversation_id ASC LIMIT ?2",
+                )
+                .map_err(DbError::from)?;
+            let rows = stmt
+                .query_map(params![0_i64, 10_i64], |row| row.get::<_, String>(3))
+                .map_err(DbError::from)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DbError::from)?;
+            Ok(rows)
+        })
+        .expect("explain pinned order plan");
+    assert!(
+        plan.iter().any(|detail| detail.contains("idx_conv_order")),
+        "expected idx_conv_order in plan: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|detail| detail.to_uppercase().contains("TEMP B-TREE")),
+        "expected no temp b-tree for ORDER BY: {plan:?}"
+    );
 }
 
 #[test]
@@ -907,6 +1238,7 @@ fn optimistic_send_settles_in_place_and_marks_outbox_done() {
         message_id: "m1".to_owned(),
         seq: 1,
         at_ms: 2_000,
+        reply_to: None,
     };
     let settled = db.settle_optimistic(&settlement, 2_100).expect("结算失败");
     assert_eq!(
@@ -945,6 +1277,7 @@ fn optimistic_send_settles_in_place_and_marks_outbox_done() {
         message_id: "m9".to_owned(),
         seq: 9,
         at_ms: 9_000,
+        reply_to: None,
     };
     assert!(matches!(
         db.settle_optimistic(&unknown, 9_100),
@@ -982,6 +1315,7 @@ fn old_seq_settlement_does_not_overwrite_newer_preview() {
                 message_id: "m1".to_owned(),
                 seq: 1,
                 at_ms: 2_000,
+                reply_to: None,
             },
             2_100,
         )
@@ -1055,6 +1389,7 @@ fn settle_merges_sse_echo_inserted_before_post_response() {
                 message_id: "m5".to_owned(),
                 seq: 5,
                 at_ms: 1_600,
+                reply_to: None,
             },
             1_700,
         )
@@ -1585,4 +1920,175 @@ fn backfill_gaps_query_uses_message_seq_index_not_full_scan() {
     // 无缺口时空结果（不是错误）。
     let gaps = db.backfill_gaps().expect("对账查询");
     assert!(gaps.is_empty(), "连续会话无缺口：{gaps:?}");
+}
+
+#[test]
+fn migration_v5_backfills_reply_to_seq_and_uses_lookup_index() {
+    let dir = TestDir::new("v5-reply-backfill");
+    let path = dir.db_path();
+    {
+        let mut db = LocalDb::open(&path).expect("create v5 db");
+        upsert_last_seq(&mut db, "c1", 3);
+        upsert_last_seq(&mut db, "c2", 1);
+        seed_message(&mut db, "c1", 1, agent_sender("a1"), "target", false);
+        let reply = MessageInsert::synced("m2", "c1", 2, 1_002, agent_sender("a1"), "reply")
+            .with_reply_to("m1");
+        db.insert_message(&reply).expect("insert m2");
+        let missing = MessageInsert::synced("m3", "c1", 3, 1_003, agent_sender("a1"), "missing")
+            .with_reply_to("m404");
+        db.insert_message(&missing).expect("insert m3");
+        insert_row(
+            &mut db,
+            "c2",
+            "m90",
+            1,
+            agent_sender("a2"),
+            "other conv",
+            false,
+        );
+        let cross = MessageInsert::synced("m4", "c1", 4, 1_004, agent_sender("a1"), "cross")
+            .with_reply_to("m90");
+        db.insert_message(&cross).expect("insert m4");
+        let pending = OptimisticMessage::new(
+            "c1",
+            "cm-v5-pending",
+            account_sender("acc0000000001"),
+            1_005,
+        )
+        .with_text("pending")
+        .with_reply_to("m1");
+        db.create_pending_message(&pending)
+            .expect("pending + outbox");
+    }
+    // Simulate a real v4 DB: remove v5 columns/index and migration record.
+    {
+        let conn = Connection::open(&path).expect("direct v4 downgrade");
+        conn.execute_batch(
+            "DROP INDEX idx_msg_message_id_conv; \
+             ALTER TABLE messages DROP COLUMN reply_to_seq; \
+             ALTER TABLE outbox DROP COLUMN reply_to_seq; \
+             DELETE FROM schema_migrations WHERE version = 5; \
+             PRAGMA user_version = 4;",
+        )
+        .expect("downgrade to v4 schema");
+    }
+    let db = LocalDb::open(&path).expect("v4 -> v5 migration");
+    assert_eq!(db.schema_version(), 5);
+    let m2 = db.message_by_message_id("m2").expect("m2").expect("m2 row");
+    assert_eq!(m2.reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(m2.reply_to_seq, Some(1));
+    let m3 = db.message_by_message_id("m3").expect("m3").expect("m3 row");
+    assert_eq!(m3.reply_to_seq, None, "missing target keeps NULL");
+    let m4 = db.message_by_message_id("m4").expect("m4").expect("m4 row");
+    assert_eq!(
+        m4.reply_to_seq, None,
+        "cross-conversation target must not backfill"
+    );
+    let pending = db
+        .message_by_client_msg_id("cm-v5-pending")
+        .expect("pending query")
+        .expect("pending row");
+    assert_eq!(pending.reply_to_id.as_deref(), Some("m1"));
+    assert_eq!(pending.reply_to_seq, Some(1));
+    let outbox = db
+        .outbox_entry("cm-v5-pending")
+        .expect("outbox")
+        .expect("outbox row");
+    assert_eq!(outbox.reply_to_seq, Some(1));
+
+    let conn = Connection::open(&path).expect("plan connection");
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN UPDATE messages SET reply_to_seq = (SELECT target.seq FROM messages AS target WHERE target.message_id = messages.reply_to_id AND target.conversation_id = messages.conversation_id AND target.seq > 0 ORDER BY target.seq DESC LIMIT 1) WHERE reply_to_id IS NOT NULL AND reply_to_seq IS NULL",
+        )
+        .expect("prepare plan");
+    let plan = stmt
+        .query_map(params![], |row| row.get::<_, String>(3))
+        .expect("query plan")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect plan")
+        .join("\n");
+    assert!(
+        plan.contains("idx_msg_message_id_conv"),
+        "backfill must use covering message-id index: {plan}"
+    );
+    assert!(
+        !plan.to_uppercase().contains("TEMP B-TREE"),
+        "no temp btree: {plan}"
+    );
+}
+
+#[test]
+fn reply_pointer_update_mutable_and_settlement_are_authoritative() {
+    let mut db = memory_db();
+    upsert_last_seq(&mut db, "c1", 5);
+    seed_message(&mut db, "c1", 1, agent_sender("a1"), "m1", false);
+    seed_message(&mut db, "c1", 3, agent_sender("a1"), "m3", false);
+    let mut input = MessageInsert::synced("m2", "c1", 2, 1_002, agent_sender("a1"), "m2")
+        .with_reply_pointer("m1", 1);
+    db.insert_message(&input).expect("insert m2");
+    let row = db.message_by_message_id("m2").unwrap().unwrap();
+    assert_eq!(
+        (row.reply_to_id.as_deref(), row.reply_to_seq),
+        (Some("m1"), Some(1))
+    );
+    input.reply_to_id = Some("m3".to_owned());
+    input.reply_to_seq = Some(3);
+    db.insert_message(&input).expect("update m2 reply");
+    let row = db.message_by_message_id("m2").unwrap().unwrap();
+    assert_eq!(
+        (row.reply_to_id.as_deref(), row.reply_to_seq),
+        (Some("m3"), Some(3))
+    );
+    input.reply_to_id = None;
+    input.reply_to_seq = None;
+    db.insert_message(&input).expect("clear m2 reply");
+    let row = db.message_by_message_id("m2").unwrap().unwrap();
+    assert_eq!((row.reply_to_id.as_deref(), row.reply_to_seq), (None, None));
+
+    let pending = OptimisticMessage::new("c1", "cm-settle", account_sender("acc0000000001"), 1_004)
+        .with_text("settle")
+        .with_reply_pointer("m1", 1);
+    db.create_pending_message(&pending).expect("pending settle");
+    let settlement = Settlement {
+        client_msg_id: "cm-settle".to_owned(),
+        message_id: "m4".to_owned(),
+        seq: 4,
+        at_ms: 1_004,
+        reply_to: Some(crate::protocol::types::ReplyRef {
+            message_id: "m3".to_owned(),
+            seq: 3,
+        }),
+    };
+    let settled = db
+        .settle_optimistic(&settlement, 1_005)
+        .expect("settle reply");
+    assert_eq!(
+        (settled.reply_to_id.as_deref(), settled.reply_to_seq),
+        (Some("m3"), Some(3))
+    );
+    let pending = OptimisticMessage::new(
+        "c1",
+        "cm-settle-clear",
+        account_sender("acc0000000001"),
+        1_006,
+    )
+    .with_text("settle clear")
+    .with_reply_pointer("m1", 1);
+    db.create_pending_message(&pending)
+        .expect("pending settle clear");
+    let settlement = Settlement {
+        client_msg_id: "cm-settle-clear".to_owned(),
+        message_id: "m5".to_owned(),
+        seq: 5,
+        at_ms: 1_006,
+        reply_to: None,
+    };
+    let settled = db
+        .settle_optimistic(&settlement, 1_007)
+        .expect("settle clear reply");
+    assert_eq!(
+        (settled.reply_to_id.as_deref(), settled.reply_to_seq),
+        (None, None)
+    );
 }

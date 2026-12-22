@@ -420,6 +420,7 @@ mod tests {
             "d1",
             "http://127.0.0.1:8800",
             "新用户",
+            "data:image/png;base64,AAAA",
         );
         let settings = UiSettings {
             font_scale: 1.125,
@@ -444,6 +445,10 @@ mod tests {
         );
         assert_eq!(raw["session"]["server_url"], "http://127.0.0.1:8800");
         assert_eq!(raw["session"]["nickname"], "新用户");
+        assert_eq!(
+            raw["session"]["avatar"], "data:image/png;base64,AAAA",
+            "avatar 随 session 持久化"
+        );
         assert_eq!(raw["device_name"], "自定义桌面", "设备名显示缓存独立持久化");
         // 账号 v2：settings.json 里不再有 username 字段。
         assert!(

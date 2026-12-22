@@ -26,10 +26,13 @@
 // 属预期（`Secondary::exit` 只在单实例分支、`Toast::with_notifier` 只在测试注入等）。
 #![allow(dead_code, unused_imports)]
 
+pub mod clipboard_paste;
 pub mod deep_link;
 pub mod dpapi;
+pub mod file_picker;
 pub mod folder_picker;
 mod icon;
+pub mod image_picker;
 mod paths;
 mod reg;
 mod single_instance;

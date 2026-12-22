@@ -21,6 +21,7 @@ fn attachment_download_decodes_caches_and_saves_without_real_downloads_dir() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: IMAGE_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -55,6 +56,7 @@ fn attachment_download_decodes_caches_and_saves_without_real_downloads_dir() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: IMAGE_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {
@@ -103,6 +105,7 @@ fn attachment_download_decodes_caches_and_saves_without_real_downloads_dir() {
     handle
         .command(UiCommand::DownloadAttachment {
             file_id: MISSING_ID.to_owned(),
+            origin: pod_core::runtime::SubscribeOrigin::Explicit,
         })
         .expect("入队下载");
     let events = wait_event(&handle, Duration::from_secs(5), |event| {

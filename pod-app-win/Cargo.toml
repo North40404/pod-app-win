@@ -40,6 +40,11 @@ png = "=0.18.1"
 # 消息图片附件 JPEG 解码（U3 附件批次 · task-89；纯安全 Rust，无 unsafe 需求）。
 # 关默认 feature 去掉 x86/neon 平台加速（保持可移植、减少编译面；`std` 提供 Cursor/IO）。
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+
+# 头像 data URL：JPEG 编码（128×128，≤65535 字节）与 base64。
+# `image` 已被上游依赖锁定到 0.25.10；只启用 jpeg feature。
+base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # 单实例：命名互斥量（首实例持锁，第二实例投递 argv 后退出，desktop/01 §2.5）。
 single-instance = "=0.3.3"
 # 平台标准目录（%APPDATA% = Known Folder RoamingAppData），不猜路径（desktop/01 §2.3）。

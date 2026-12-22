@@ -41,6 +41,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
+use pod_core::runtime::SubscribeOrigin;
+
 use crate::demo::AttachmentView;
 use crate::theme::ThemeTokens;
 use crate::ui::buttons::{self, ButtonKind, ButtonSize};
@@ -807,6 +809,8 @@ pub enum AttachmentAction {
     Download {
         /// 协议文件 id。
         file_id: String,
+        /// 调度来源：可见图片 ensure_loaded→AutoPrefetch；用户点击/重试→Explicit。
+        origin: SubscribeOrigin,
     },
     /// 保存到 `Downloads\Pod`（worker 侧完成；非图片文件也走这里，未缓存则先下载）。
     Save {
@@ -1091,8 +1095,12 @@ pub fn image_size(file_id: &str) -> Option<(u32, u32)> {
     })
 }
 
-/// 排队一次下载（幂等：Pending/Ready 不重复入队；Failed 只能由用户点击重试触发）。
+/// 排队一次可见图片自动下载（幂等：Pending/Ready 不重复入队；Failed 只能由用户点击重试触发）。
 pub fn request_download(file_id: &str) {
+    request_download_with_origin(file_id, SubscribeOrigin::AutoPrefetch);
+}
+
+fn request_download_with_origin(file_id: &str, origin: SubscribeOrigin) {
     if !pod_core::files::is_valid_file_id(file_id) {
         return;
     }
@@ -1106,6 +1114,7 @@ pub fn request_download(file_id: &str) {
         entry.error = None;
         store.actions.push(AttachmentAction::Download {
             file_id: file_id.to_owned(),
+            origin,
         });
     });
 }
@@ -1125,7 +1134,7 @@ pub fn request_retry(file_id: &str) {
             entry.error = None;
         }
     });
-    request_download(file_id);
+    request_download_with_origin(file_id, SubscribeOrigin::Explicit);
 }
 
 /// 请求保存附件（worker 侧读缓存/下载 → `Downloads\Pod`）。
@@ -2423,7 +2432,8 @@ mod tests {
         assert_eq!(
             actions[0],
             AttachmentAction::Download {
-                file_id: ID_A.to_owned()
+                file_id: ID_A.to_owned(),
+                origin: SubscribeOrigin::AutoPrefetch,
             }
         );
         // 已在 Pending：不重复入队。

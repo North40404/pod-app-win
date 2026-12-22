@@ -337,12 +337,14 @@ impl PodApp {
             );
             return;
         };
+        self.avatar_crop = None;
         self.agent_edit = Some(contacts::AgentEditDialog::from_agent(&agent));
     }
 
     /// 关闭「编辑 Agent」弹窗（取消/ESC/点击遮罩）。
     pub fn close_agent_edit(&mut self) {
         self.agent_edit = None;
+        self.avatar_crop = None;
     }
 
     /// 提交「编辑 Agent」：本地校验通过后入队 `UiCommand::UpdateAgent`（`PATCH /agents/{id}`）。
@@ -356,7 +358,7 @@ impl PodApp {
         if dialog.submitting {
             return;
         }
-        let (name, visibility) = match contacts::agent_edit_payload(dialog) {
+        let (name, avatar, visibility) = match contacts::agent_edit_payload(dialog) {
             Ok(payload) => payload,
             Err(error) => {
                 if let Some(dialog) = self.agent_edit.as_mut() {
@@ -369,6 +371,7 @@ impl PodApp {
         if !self.enqueue(UiCommand::UpdateAgent {
             agent_id: agent_id.clone(),
             name: name.clone(),
+            avatar,
             visibility,
         }) {
             if let Some(dialog) = self.agent_edit.as_mut() {
@@ -426,6 +429,37 @@ impl PodApp {
                 self.close_overlay(layer);
             }
             return;
+        }
+        if self.avatar_crop.is_some() {
+            self.avatar_crop = None;
+            return;
+        }
+        if self.group_remove_confirm.is_some() {
+            self.group_remove_confirm = None;
+            return;
+        }
+        if self.group_dissolve_confirm.is_some() {
+            self.group_dissolve_confirm = None;
+            return;
+        }
+        if self.group_create.is_some() {
+            // 创建请求在途：与弹窗禁用按钮一致，不能偷偷关掉导致回执无处回填。
+            if self
+                .group_create
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitting)
+            {
+                return;
+            }
+            self.group_create = None;
+            return;
+        }
+        if self.profile_page.is_some() {
+            self.close_profile_page();
+            return;
+        }
+        if self.group_info_page.is_some() {
+            self.close_group_info();
         }
     }
 

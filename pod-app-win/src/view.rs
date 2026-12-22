@@ -10,7 +10,7 @@
 //! 本模块是**纯函数**投射，不做 I/O、不调用 core、不改状态，便于单测。
 
 use pod_core::db::{self, MessageRow, MessageState};
-use pod_core::protocol::types::{MemberRef, MessageAttachment, SenderKind};
+use pod_core::protocol::types::{ConversationType, MemberRef, MessageAttachment, SenderKind};
 
 use crate::demo::{AttachmentView, Conversation, ConversationKind, DeliveryState, Message, Role};
 
@@ -41,9 +41,11 @@ pub fn conversation(row: &db::Conversation) -> Conversation {
     } else {
         row.title.as_str()
     };
-    // 与 core `list_conversations` 的 `ORDER BY last_message_at DESC` 对齐（不带 updated_at），
-    // 这样「Pod系统」按最后活动时间并入时不会打乱普通会话的相对顺序。
+    // H4：普通会话顺序唯一 owner 是 core `conversations::list`（hidden→pinned_at DESC→
+    // last_message_at DESC→id ASC）；host 只做该顺序的视图投影，不再据此排序普通行。
+    // sort_at_ms 只用于显示 + PodSystem 单行插入比较（=last_message_at，不带 updated_at）。
     let sort_at_ms = row.last_message_at;
+    let is_group = row.conversation_type == ConversationType::Group;
     Conversation {
         id: view_id(&row.conversation_id),
         title: title.to_owned(),
@@ -52,8 +54,26 @@ pub fn conversation(row: &db::Conversation) -> Conversation {
         updated_at: clock_opt(sort_at_ms),
         avatar: avatar_of(title, &row.conversation_id),
         messages: Vec::new(),
-        kind: ConversationKind::Normal,
+        kind: if is_group {
+            ConversationKind::Group
+        } else {
+            ConversationKind::Normal
+        },
+        // 单一事实源：群成员/设置只来自 Conversation.members / Conversation.settings；
+        // 不新增 memberCount / ownerAccountId / myRole 平行字段。
+        members: if is_group {
+            row.members.clone()
+        } else {
+            Vec::new()
+        },
+        settings: if is_group {
+            serde_json::from_value(row.settings.clone()).ok()
+        } else {
+            None
+        },
         sort_at_ms,
+        pinned_at: row.pinned_at,
+        muted: row.muted,
     }
 }
 
@@ -73,6 +93,9 @@ pub fn message(row: &MessageRow) -> Message {
         delivery: delivery_of(row.state),
         client_msg_id: row.client_msg_id.clone(),
         message_id: row.message_id.clone(),
+        reply_to_id: row.reply_to_id.clone(),
+        reply_to_seq: row.reply_to_seq,
+        quote_preview: None,
     }
 }
 
@@ -109,6 +132,54 @@ pub fn attachments(items: &[MessageAttachment]) -> Vec<AttachmentView> {
             )
         })
         .collect()
+}
+
+/// H5：只读引用上下文消息 → 临时 jump 视图 Message（无 local row id/clientMsgId/state；
+/// 仅用于 transient 只读列表，绝不可并入主窗口 send/retry/markRead）。
+#[must_use]
+pub fn context_message(message: &pod_core::runtime::message_context::ContextMessage) -> Message {
+    let role = if message.is_mine {
+        Role::User
+    } else {
+        match message.sender.kind {
+            SenderKind::Account => Role::User,
+            SenderKind::Agent => Role::Agent,
+            SenderKind::System | SenderKind::Unknown(_) => Role::System,
+        }
+    };
+    let author = if message.is_mine {
+        "我".to_owned()
+    } else if let Some(name) = message
+        .sender
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        name.to_owned()
+    } else {
+        match message.sender.kind {
+            SenderKind::System | SenderKind::Unknown(_) => "系统".to_owned(),
+            SenderKind::Agent => "Agent".to_owned(),
+            SenderKind::Account => "对方".to_owned(),
+        }
+    };
+    Message {
+        role,
+        author,
+        at: clock(message.at_ms),
+        text: message.text.clone(),
+        divider: None,
+        media: None,
+        attachments: attachments(&message.attachments),
+        mentions: mention_labels(&message.mentions),
+        seq: message.seq,
+        delivery: DeliveryState::Synced,
+        client_msg_id: None,
+        message_id: Some(message.message_id.clone()),
+        reply_to_id: message.reply_to_id.clone(),
+        reply_to_seq: message.reply_to_seq,
+        quote_preview: None,
+    }
 }
 
 /// 一批本地消息行 → 视图消息（保持 core 分页顺序：`seq` 升序、乐观行末尾）。
@@ -233,6 +304,7 @@ mod tests {
             attachments: Vec::new(),
             mentions: Vec::new(),
             reply_to_id: None,
+            reply_to_seq: None,
             state: MessageState::Synced,
             is_mine,
             created_at: 0,
@@ -378,12 +450,92 @@ mod tests {
         assert_eq!(view.last_message, "你好");
         assert_eq!(view.unread, 3);
         assert_eq!(view.avatar, "备");
+        assert_eq!(view.pinned_at, None, "H4：db pinned_at NULL → 视图 None");
         assert!(view.messages.is_empty());
 
         conv.title = " ".to_owned();
+        conv.pinned_at = Some(42);
+        let pinned = conversation(&conv);
+        assert_eq!(
+            pinned.pinned_at,
+            Some(42),
+            "H4：view::conversation 必须投影 db pinned_at（不丢失置顶 token）"
+        );
         let fallback = conversation(&conv);
         assert_eq!(fallback.title, "c9", "空标题退化到会话 id");
         assert_eq!(fallback.avatar, "C");
+    }
+
+    #[test]
+    fn conversation_maps_group_type_members_and_settings_single_source() {
+        use pod_core::protocol::types::{
+            ConversationMember, ConversationType, MemberKind, MemberRole,
+        };
+
+        let group = pod_core::db::Conversation {
+            conversation_id: "g7".to_owned(),
+            conversation_type: ConversationType::Group,
+            title: "三人小组".to_owned(),
+            avatar: None,
+            last_seq: 2,
+            local_floor_seq: 0,
+            unread_count: 0,
+            last_message_at: 1_767_225_600_000,
+            last_preview: None,
+            draft_text: String::new(),
+            muted: false,
+            pinned_at: None,
+            hidden_at: None,
+            members: vec![
+                ConversationMember {
+                    kind: MemberKind::Account,
+                    id: "acc0000000001".to_owned(),
+                    role: MemberRole::Owner,
+                    display_name: "阿岚".to_owned(),
+                    avatar: "data:image/jpeg;base64,OWNER".to_owned(),
+                    joined_at: 1,
+                },
+                ConversationMember {
+                    kind: MemberKind::Agent,
+                    id: "a1".to_owned(),
+                    role: MemberRole::Member,
+                    display_name: "助手一".to_owned(),
+                    avatar: String::new(),
+                    joined_at: 2,
+                },
+            ],
+            settings: serde_json::json!({
+                "userInvitePolicy": "owner_only",
+                "agentInviteEnabled": true,
+                "maxMembers": 50
+            }),
+            updated_at: 1,
+        };
+        let view = conversation(&group);
+        assert_eq!(
+            view.kind,
+            ConversationKind::Group,
+            "必须按 type 判定 group，不按 id 前缀"
+        );
+        assert_eq!(view.members.len(), 2);
+        assert_eq!(view.members[0].role, MemberRole::Owner);
+        assert_eq!(
+            view.settings.as_ref().map(|settings| settings.max_members),
+            Some(50)
+        );
+        assert_eq!(
+            view.settings
+                .as_ref()
+                .map(|settings| settings.agent_invite_enabled),
+            Some(true)
+        );
+        // 成员/设置来自同一快照；快照变化后重算即变化（无第二份成员表/ memberCount 字段）。
+        let mut changed = group.clone();
+        changed.members.pop();
+        changed.title = "新群名".to_owned();
+        let view2 = conversation(&changed);
+        assert_eq!(view2.title, "新群名");
+        assert_eq!(view2.members.len(), 1);
     }
 
     // ------------------------------------------------------------------
@@ -445,5 +597,75 @@ mod tests {
         assert!(!account.author.contains("acc0"));
         row.sender.kind = SenderKind::Agent;
         assert_eq!(message(&row).author, "Agent");
+    }
+    /// task-124：群聊里自己的消息（is_mine=true，sender 快照可仍是昵称）在窗口内与
+    /// MessageContext 窗口外上下文两条路径都必须 author=「我」，quote_preview.sender
+    /// 跟随「我」（不是账号兜底「对方」）；群内他人消息仍用 sender.name 快照。
+    #[test]
+    fn group_own_message_quote_author_is_me_for_window_and_context() {
+        use pod_core::runtime::message_context::ContextMessage;
+
+        let gid = view_id("g99");
+        let mut own_row = row("群里自己的原文", 5, true, SenderKind::Account);
+        own_row.conversation_id = "g99".to_owned();
+        own_row.sender.name = Some("阿岚".to_owned());
+        let own = message(&own_row);
+        assert_eq!(own.role, Role::User);
+        assert_eq!(own.author, "我", "is_mine 优先于 sender.name 快照");
+        assert_eq!(own.message_id.as_deref(), Some("m5"));
+
+        let mut reply_row = row("群里的引用回复", 6, false, SenderKind::Agent);
+        reply_row.conversation_id = "g99".to_owned();
+        reply_row.sender.name = Some("小助手".to_owned());
+        reply_row.reply_to_id = Some("m5".to_owned());
+        reply_row.reply_to_seq = Some(5);
+        let reply = message(&reply_row);
+
+        let mut window = vec![own.clone(), reply.clone()];
+        crate::quote::enrich_quotes(&mut window, gid, &std::collections::HashMap::new());
+        let preview = window[1].quote_preview.as_ref().expect("窗口内 quote 解析");
+        assert!(preview.available);
+        assert_eq!(
+            preview.sender, "我",
+            "窗口内引用自己的群消息 sender 必须是「我」"
+        );
+        assert!(preview.summary.contains("群里自己的原文"));
+
+        // 群内他人（account）消息：正常用 name 快照，不误标「我」。
+        let mut other_row = row("群友消息", 7, false, SenderKind::Account);
+        other_row.conversation_id = "g99".to_owned();
+        other_row.sender.name = Some("小岚".to_owned());
+        assert_eq!(message(&other_row).author, "小岚");
+
+        // 窗口外 context 路径：core 的 ContextMessage.is_mine=true → view::context_message
+        // 必须给「我」；再用它解析引用回复，sender 也应是「我」。
+        let ctx_own = ContextMessage {
+            message_id: "m5".to_owned(),
+            conversation_id: "g99".to_owned(),
+            seq: 5,
+            at_ms: own_row.at_ms,
+            sender: own_row.sender.clone(),
+            text: own_row.text.clone(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            is_mine: true,
+            reply_to_id: None,
+            reply_to_seq: None,
+        };
+        let ctx_view = context_message(&ctx_own);
+        assert_eq!(ctx_view.author, "我", "context_message is_mine→我");
+        assert_eq!(ctx_view.role, Role::User);
+        assert_eq!(ctx_view.message_id.as_deref(), Some("m5"));
+        let mut context_window = vec![ctx_view, reply];
+        crate::quote::enrich_quotes(&mut context_window, gid, &std::collections::HashMap::new());
+        let ctx_preview = context_window[1]
+            .quote_preview
+            .as_ref()
+            .expect("context 窗口 quote 解析");
+        assert_eq!(
+            ctx_preview.sender, "我",
+            "窗口外 context 引用自己的群消息 sender 必须是「我」"
+        );
+        assert!(ctx_preview.available);
     }
 }

@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 
 use crate::protocol::types::{
     AttachmentKind, ConversationMember, ConversationType, MemberRef, Message, MessageAttachment,
-    Sender, SenderKind,
+    ReplyRef, Sender, SenderKind,
 };
 
 use super::DbError;
@@ -339,6 +339,8 @@ pub struct Cursor {
     pub peer_read_seq: i64,
     /// 本地最大连续已接收 `seq`（缺口判定）。
     pub recv_seq: i64,
+    /// 已从服务端感知到的最大 seq（SSE since 水位；task-4 持久化）。
+    pub synced_seq: i64,
     /// 本地行更新时间（毫秒）。
     pub updated_at: i64,
 }
@@ -387,6 +389,8 @@ pub struct MessageRow {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 `messageId`（`m{n}`，可选）。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq（与 reply_to_id 成对；旧行可为 NULL）。
+    pub reply_to_seq: Option<i64>,
     /// 本地状态。
     pub state: MessageState,
     /// 是否本账号本人发出（自己 agent 的消息为 `false`，计入未读）。
@@ -420,7 +424,13 @@ impl MessageRow {
             at: self.at_ms,
             attachments: self.attachments.clone(),
             mentions: self.mentions.clone(),
-            reply_to: None,
+            reply_to: match (&self.reply_to_id, self.reply_to_seq) {
+                (Some(message_id), Some(seq)) => Some(ReplyRef {
+                    message_id: message_id.clone(),
+                    seq,
+                }),
+                _ => None,
+            },
         })
     }
 }
@@ -448,6 +458,8 @@ pub struct MessageInsert {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 id。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq。
+    pub reply_to_seq: Option<i64>,
     /// 是否本账号本人发出。
     pub is_mine: bool,
     /// 本地入库时间（毫秒）。
@@ -476,6 +488,7 @@ impl MessageInsert {
             attachments: Vec::new(),
             mentions: Vec::new(),
             reply_to_id: None,
+            reply_to_seq: None,
             is_mine: false,
             created_at: at_ms,
         }
@@ -498,6 +511,11 @@ impl MessageInsert {
                 .reply_to
                 .as_ref()
                 .map(|reply| reply.message_id.clone()),
+            reply_to_seq: message
+                .reply_to
+                .as_ref()
+                .filter(|reply| reply.seq > 0)
+                .map(|reply| reply.seq),
             is_mine,
             created_at,
         }
@@ -535,6 +553,14 @@ impl MessageInsert {
     #[must_use]
     pub fn with_reply_to(mut self, reply_to_id: impl Into<String>) -> Self {
         self.reply_to_id = Some(reply_to_id.into());
+        self
+    }
+
+    /// 设置引用锚点（id + seq 成对）。
+    #[must_use]
+    pub fn with_reply_pointer(mut self, reply_to_id: impl Into<String>, reply_to_seq: i64) -> Self {
+        self.reply_to_id = Some(reply_to_id.into());
+        self.reply_to_seq = Some(reply_to_seq);
         self
     }
 }
@@ -611,6 +637,8 @@ pub struct OptimisticMessage {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 id。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq。
+    pub reply_to_seq: Option<i64>,
     /// 发送者（本账号本人）。
     pub sender: Sender,
     /// 本地时钟（结算后覆盖为服务端 `at`）。
@@ -633,6 +661,7 @@ impl OptimisticMessage {
             attachments: Vec::new(),
             mentions: Vec::new(),
             reply_to_id: None,
+            reply_to_seq: None,
             sender,
             at_ms,
         }
@@ -665,6 +694,14 @@ impl OptimisticMessage {
         self.reply_to_id = Some(reply_to_id.into());
         self
     }
+
+    /// 设置引用锚点（id + seq 成对）。
+    #[must_use]
+    pub fn with_reply_pointer(mut self, reply_to_id: impl Into<String>, reply_to_seq: i64) -> Self {
+        self.reply_to_id = Some(reply_to_id.into());
+        self.reply_to_seq = Some(reply_to_seq);
+        self
+    }
 }
 
 /// 乐观发送落库结果（消息行 + outbox 行，同事务提交）。
@@ -689,6 +726,8 @@ pub struct Settlement {
     pub seq: i64,
     /// 服务端 `at`（毫秒）。
     pub at_ms: i64,
+    /// 服务端发送响应中的权威引用锚点（`replyTo`；无引用 = None）。
+    pub reply_to: Option<ReplyRef>,
 }
 
 /// outbox 入参（发送意图）。
@@ -706,6 +745,8 @@ pub struct OutboxInput {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 id。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq。
+    pub reply_to_seq: Option<i64>,
     /// 本地创建时间（毫秒）。
     pub local_at: i64,
     /// 最早可尝试时间（毫秒；0 = 立即）。
@@ -725,6 +766,7 @@ impl OutboxInput {
             attachments: message.attachments.clone(),
             mentions: message.mentions.clone(),
             reply_to_id: message.reply_to_id.clone(),
+            reply_to_seq: message.reply_to_seq,
             local_at: message.at_ms,
             next_attempt_at: 0,
             created_at: message.at_ms,
@@ -749,6 +791,8 @@ pub struct OutboxRecord {
     pub mentions: Vec<MemberRef>,
     /// 引用消息 id。
     pub reply_to_id: Option<String>,
+    /// 引用消息本地 seq。
+    pub reply_to_seq: Option<i64>,
     /// 本地创建时间（毫秒）。
     pub local_at: i64,
     /// 已尝试次数。

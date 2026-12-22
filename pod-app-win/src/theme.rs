@@ -12,6 +12,7 @@
 //! 本文件同时是「散落硬编码 → token」的唯一归属地：
 //! - `Sizes` 增补线宽/圆角档/富内容布局/标题档/代码与公式字号/气泡圆角/导航项高等 token；
 //! - `Colors` 增补 `link`/`overlay`/`focus_ring`/`disabled_text`/`border_strong` 语义槽位；
+//!   U-08 增补 `primary_disabled_bg`/`primary_disabled_text`/`primary_disabled_border`（Primary 禁用雾蓝）；
 //! - `ContentColors`（代码/表格/引用/公式语义色）与 `FormulaColors`（`pod_math::Palette` 同源）；
 //! - `ThemeTokens` 派生 helper（`font_*`/`margin`/页面专用尺寸）收敛 U1 魔法倍率；
 //! - `ThemeTokens::rev()` 全量 token 指纹，供 U3 布局缓存失效。
@@ -110,6 +111,12 @@ pub struct Colors {
         reason = "1.0.0 预留：输入框/可交互控件描边在后续主题任务启用，默认值先入 token"
     )]
     pub border_strong: Color32,
+    /// U-08：Primary 禁用底色（2026-12-21 按手机深色参照改为无填充 → 透明；不再依赖 egui 半透明叠加）。
+    pub primary_disabled_bg: Color32,
+    /// U-08：Primary 禁用文字（2026-12-21 取手机深色 disabled「清理…」实测 #68646D）。
+    pub primary_disabled_text: Color32,
+    /// U-08：Primary 禁用描边（透明 = 无边框；手机 disabled 为无框文字）。
+    pub primary_disabled_border: Color32,
 }
 
 impl Colors {
@@ -141,6 +148,11 @@ impl Colors {
             focus_ring: Color32::from_rgb(0x60, 0xA5, 0xFA),
             disabled_text: Color32::from_rgb(0x8B, 0x8D, 0x91),
             border_strong: Color32::from_rgb(0x6B, 0x72, 0x80),
+            // U-08：Primary disabled 亮雾蓝语义组（用户 2026-12-21 二审回调：
+            // bg/border = transparent（2026-12-21 无蓝底回调），text #68646D（手机同款）；对比度由主题测试约束）。
+            primary_disabled_bg: Color32::TRANSPARENT,
+            primary_disabled_text: Color32::from_rgb(0x68, 0x64, 0x6D),
+            primary_disabled_border: Color32::TRANSPARENT,
         }
     }
 }
@@ -197,6 +209,10 @@ pub struct Sizes {
     pub list_width: f32,
     pub list_width_min: f32,
     pub list_width_max: f32,
+    /// U-11：联系人页内容列最大宽（用户确认 840；可用宽度更窄时取 available）。
+    pub contacts_content_max_width: f32,
+    /// U-11：群聊信息页内容列最大宽（确认 720；可用宽度更窄时取 available）。
+    pub group_info_content_max_width: f32,
 
     // —— 弹窗 / 对话框（1.0.0-rc3 · task-94；默认值 = 改造前硬编码，观感零变化）——
     //
@@ -318,6 +334,8 @@ impl Sizes {
             list_width: crate::layout::CONVERSATION_LIST_WIDTH_DEFAULT,
             list_width_min: crate::layout::CONVERSATION_LIST_WIDTH_MIN,
             list_width_max: crate::layout::CONVERSATION_LIST_WIDTH_MAX,
+            contacts_content_max_width: 840.0,
+            group_info_content_max_width: 720.0,
 
             // 弹窗 / 对话框（rc3）：默认值与改造前一致（`font_body × 24 = 336`；按钮 84 × 32）。
             modal_width_em: 24.0,
@@ -768,6 +786,9 @@ fn hash_colors(hasher: &mut impl std::hash::Hasher, colors: &Colors) {
         colors.focus_ring,
         colors.disabled_text,
         colors.border_strong,
+        colors.primary_disabled_bg,
+        colors.primary_disabled_text,
+        colors.primary_disabled_border,
     ] {
         hash_color(hasher, color);
     }
@@ -808,6 +829,8 @@ fn hash_sizes(hasher: &mut impl std::hash::Hasher, sizes: &Sizes) {
         sizes.list_width,
         sizes.list_width_min,
         sizes.list_width_max,
+        sizes.contacts_content_max_width,
+        sizes.group_info_content_max_width,
         sizes.modal_width_em,
         sizes.button_min_width_em,
         sizes.dialog_action_gap,
@@ -1020,6 +1043,12 @@ mod tests {
                 "颜色 token 默认值应与改造前逐值一致"
             );
         }
+        assert_eq!(colors.primary_disabled_bg, Color32::TRANSPARENT);
+        assert_eq!(colors.primary_disabled_border, Color32::TRANSPARENT);
+        assert_eq!(
+            colors.primary_disabled_text,
+            Color32::from_rgb(0x68, 0x64, 0x6D)
+        );
         assert_eq!(
             colors.overlay,
             Color32::from_rgba_premultiplied(0x00, 0x00, 0x00, 0x66)
@@ -1064,6 +1093,9 @@ mod tests {
             (sizes.list_width, 260.0),
             (sizes.list_width_min, 180.0),
             (sizes.list_width_max, 360.0),
+            // —— U-11：确认的宽屏内容列上限（居中；窄窗取 available）——
+            (sizes.contacts_content_max_width, 840.0),
+            (sizes.group_info_content_max_width, 720.0),
             // —— 弹窗 / 对话框（rc3）：默认值 = 改造前硬编码 ——
             (sizes.modal_width_em, 24.0),
             (sizes.button_min_width_em, 6.0),
@@ -1298,6 +1330,28 @@ mod tests {
         assert!(
             contrast(colors.border_strong, colors.bg) >= 3.0,
             "border_strong 与 bg 对比度应 ≥3:1"
+        );
+        // 2026-12-21 手机深色参照后，disabled Primary 改为无蓝底、无边框、手机同款灰字 #68646D：
+        // 桌面弹窗 panel #23272E 上约 2.59:1（手机 #68646D on #2B2930 实测 2.48:1，disabled 属对比度豁免）。
+        assert_eq!(
+            colors.primary_disabled_bg,
+            Color32::TRANSPARENT,
+            "disabled Primary 不再有蓝底（无填充）"
+        );
+        assert_eq!(
+            colors.primary_disabled_border,
+            Color32::TRANSPARENT,
+            "disabled Primary 不再有边框"
+        );
+        let text_vs_panel = contrast(colors.primary_disabled_text, colors.panel);
+        assert!(
+            (text_vs_panel - 2.59).abs() < 0.02,
+            "primary_disabled_text 与弹窗 panel 对比度应约 2.59:1（手机深色 disabled 2.48:1 参照），实际 {text_vs_panel}"
+        );
+        assert_eq!(
+            colors.accent_strong,
+            Color32::from_rgb(0x25, 0x63, 0xEB),
+            "enabled Primary 主蓝 accent_strong 不变"
         );
     }
 

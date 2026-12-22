@@ -39,6 +39,232 @@ fn config() -> CoreConfig {
     )
 }
 
+// ======================================================================
+// task-13：实现审阅 I-03/I-04/I-05/I-06 回归
+// ======================================================================
+
+#[test]
+fn task13_ensure_dm_new_conversation_seeds_warm_pending_not_legacy_gap() {
+    let mut h = start_registered();
+    h.transport.respond_ok(serde_json::json!({
+        "ok": true,
+        "created": true,
+        "conversation": {"conversationId": "c9", "type": "dm_agent", "title": "agent", "lastSeq": 500}
+    }));
+    let id = block_on(h.core.ensure_dm_agent_conversation("a2")).expect("ensure dm");
+    assert_eq!(id, "c9");
+    let state = h
+        .core
+        .db
+        .window_state("c9")
+        .expect("state")
+        .expect("state row");
+    assert!(
+        state.is_warm_pending(),
+        "新 conversation 入口必须 seed warm_pending"
+    );
+    assert_eq!(state.target_seq, 500);
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0,
+        "不得当 legacy 0→500 gap"
+    );
+    assert!(
+        !h.core
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, Event::BackfillNeeded(_)))
+    );
+}
+
+#[test]
+fn task13_finish_refresh_conversations_new_conversation_seeds_warm_pending() {
+    let mut h = start_registered();
+    let response: crate::protocol::types::ConversationListResponse =
+        serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "conversations": [{
+                "conversationId": "c8",
+                "type": "dm_agent",
+                "title": "from refresh",
+                "lastSeq": 300,
+                "updatedAt": 1_766_580_000_000_i64,
+                "unread": 2,
+                "readSeq": 1
+            }]
+        }))
+        .expect("conversation list response");
+    h.core
+        .finish_refresh_conversations(Ok(response))
+        .expect("finish refresh conversations");
+    let state = h
+        .core
+        .db
+        .window_state("c8")
+        .expect("state")
+        .expect("state row");
+    assert!(
+        state.is_warm_pending(),
+        "/conversations 新会话也必须 seed pending"
+    );
+    assert_eq!(state.target_seq, 300);
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn task13_sync_fresh_detection_works_beyond_200_existing_conversations() {
+    let mut h = start_registered();
+    for index in 0..201 {
+        let id = format!("old{index:03}");
+        let mut up = ConversationUpsert::new(id.clone(), ConversationType::DmAgent);
+        up.last_seq = 1;
+        h.core.db.upsert_conversation(&up).expect("seed old conv");
+    }
+    let mut conversations = Vec::new();
+    for index in 0..201 {
+        conversations.push(serde_json::json!({
+            "conversationId": format!("old{index:03}"),
+            "type": "dm_agent",
+            "lastSeq": 1,
+            "updatedAt": 1_766_580_000_000_i64,
+            "members": []
+        }));
+    }
+    conversations.push(serde_json::json!({
+        "conversationId": "c_new",
+        "type": "dm_agent",
+        "lastSeq": 7,
+        "updatedAt": 1_766_580_000_001_i64,
+        "members": []
+    }));
+    let response: crate::net::dto::SyncResponse = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "rev": 88,
+        "doc": {"rev": 88, "conversations": conversations, "cursors": []}
+    }))
+    .expect("big sync response");
+    h.core
+        .finish_refresh_sync(0, Ok(response))
+        .expect("finish big sync");
+    let pending = h.core.pending_warm_starts().expect("pending");
+    assert_eq!(
+        pending.len(),
+        1,
+        "prior 列表 >200 时只能 mark 真正新会话：{:?}",
+        pending
+            .iter()
+            .map(|s| &s.conversation_id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(pending[0].conversation_id, "c_new");
+}
+
+#[test]
+fn task13_load_older_rejects_non_contiguous_page_without_floor_change() {
+    let mut h = seed_windowed_core(1000);
+    // floor=800；正常请求 beforeSeq=801 应返回 701..800 的邻接页。这里故意给 601..700（tail!=800）。
+    h.transport.respond_ok(window_page(601, 700, 1000));
+    let err =
+        block_on(h.core.load_older_messages("c1", 801, 100)).expect_err("non-adjacent must fail");
+    match err {
+        CoreError::Protocol { code, .. } => assert_eq!(code, "history_not_contiguous"),
+        other => panic!("expect history_not_contiguous, got {other:?}"),
+    }
+    let conv = h.core.db.get_conversation("c1").unwrap().unwrap();
+    assert_eq!(conv.local_floor_seq, 800, "不邻接时不得改 floor");
+    assert_eq!(h.core.db.message_count("c1").unwrap(), 200, "不得写旧岛");
+}
+
+#[test]
+fn task13_after_direction_has_more_does_not_write_remote_has_more() {
+    let mut h = seed_windowed_core(1000);
+    let mut up = ConversationUpsert::new("c1", ConversationType::DmAgent);
+    up.last_seq = 1100;
+    h.core.upsert_conversation(&up).unwrap();
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        1
+    );
+    let _ = h.core.drain_events();
+
+    // after 方向 page：只返 1001..=1050，page.hasMore=true 表示“后面还有更新消息”，不是更早。
+    let mut page = window_page(1001, 1050, 1100);
+    page["retainedFromSeq"] = serde_json::json!(1);
+    page["hasMore"] = serde_json::json!(true);
+    h.transport.respond_ok(page);
+    let out =
+        block_on(h.core.backfill_conversation("c1", 1000, 1100, 100)).expect("after backfill");
+    assert!(out.complete);
+    let state = h.core.db.window_state("c1").unwrap().unwrap();
+    assert_ne!(
+        state.remote_has_more, 1,
+        "after 方向 hasMore 不得污染 remote older has_more"
+    );
+    assert_eq!(
+        state.remote_has_more, 0,
+        "保持 seed 时的 older has_more=false"
+    );
+}
+
+#[test]
+fn task13_full_resync_and_logout_clear_remote_window_state() {
+    let mut h = seed_windowed_core(1000);
+    h.core
+        .db
+        .note_server_retention("c1", 901, Some(false), 0)
+        .unwrap();
+    let before = h.core.db.window_state("c1").unwrap().unwrap();
+    assert_eq!(before.server_retained_from_seq, 901);
+    h.core.db.set_full_resync_needed(true, 0).unwrap();
+    let (local_rev, _client) = h.core.begin_refresh_sync().unwrap();
+    assert_eq!(local_rev, 0);
+    h.core
+        .finish_refresh_sync(local_rev, Ok(window_sync_doc(1000, 1000)))
+        .unwrap();
+    let after = h.core.db.window_state("c1").unwrap().unwrap();
+    assert!(after.is_warm_pending());
+    assert_eq!(
+        after.server_retained_from_seq, 0,
+        "full resync 后旧 server 边界必须清"
+    );
+    assert_eq!(
+        after.remote_has_more, -1,
+        "full resync 后 remote 状态必须 unknown"
+    );
+
+    // 重新 warm 后设一个 remote 边界，logout 必须清掉。
+    h.transport.respond_ok(window_page(801, 1000, 1000));
+    let out = block_on(h.core.warm_start_conversation("c1")).expect("warm after resync");
+    assert_eq!(out.recv_seq, 1000);
+    h.core
+        .db
+        .note_server_retention("c1", 901, Some(false), 0)
+        .unwrap();
+    h.transport.respond_ok(serde_json::json!({"ok": true}));
+    let _ = block_on(h.core.logout());
+    let after_logout = h.core.db.window_state("c1").unwrap().unwrap();
+    assert_eq!(
+        after_logout.server_retained_from_seq, 0,
+        "logout 清 remote server floor"
+    );
+    assert_eq!(
+        after_logout.remote_has_more, -1,
+        "logout 清 remote_has_more"
+    );
+}
+
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1373,8 +1599,12 @@ fn full_resync_needed_is_consumed_by_full_sync_refresh() {
         "冲突后的本地消息应清掉，等待按新结构全量补拉"
     );
     let gaps = h.core.db.backfill_gaps().expect("核缺口");
-    assert_eq!(gaps.len(), 1, "reset 后 recv_seq=0 应产生全量缺口");
-    assert_eq!((gaps[0].after_seq, gaps[0].until_seq), (0, 5));
+    assert_eq!(gaps.len(), 1, "旧 recv 保留（C-03），原始 gap 仍在");
+    assert_eq!((gaps[0].after_seq, gaps[0].until_seq), (1, 5));
+    let pending = h.core.pending_warm_starts().expect("warm pending");
+    assert_eq!(pending.len(), 1, "full resync 后登记 warm_pending");
+    assert_eq!(pending[0].conversation_id, "c1");
+    assert!(pending[0].is_warm_pending());
     let cleared = h
         .core
         .conversations(false, 10)
@@ -1382,7 +1612,17 @@ fn full_resync_needed_is_consumed_by_full_sync_refresh() {
         .into_iter()
         .next()
         .expect("会话存在");
-    assert_eq!(cleared.last_preview, None, "reset 应清掉旧预览");
+    assert_eq!(
+        cleared.last_preview.as_deref(),
+        Some("old text"),
+        "C-05：reset 不得清旧预览"
+    );
+    assert_eq!(cleared.unread_count, 1, "C-05：reset 不得把 unread 归 0");
+    assert_eq!(
+        h.core.db.cursor("c1").unwrap().unwrap().read_seq,
+        0,
+        "readSeq 未被 reset 改"
+    );
     // 全量补回（从空开始）的最后一条 seq==last_seq 仍是尾部，应恢复摘要预览。
     let restored = protocol_message("m5", 5, SenderKind::Agent, "a2", "恢复最后一条");
     h.core
@@ -1406,4 +1646,338 @@ fn full_resync_needed_is_consumed_by_full_sync_refresh() {
     );
     let (next_rev, _client) = h.core.begin_refresh_sync().expect("再次 begin");
     assert_eq!(next_rev, 60, "flag 清除后恢复正常 sinceRev");
+}
+
+// ======================================================================
+// task-4：同步窗口 / warm-start（v0 + C-01/C-02/C-03 回归）
+// ======================================================================
+
+fn window_sync_doc(last_seq: i64, read_seq: i64) -> crate::net::dto::SyncResponse {
+    serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "rev": 77,
+        "doc": {
+            "rev": 77,
+            "conversations": [{
+                "conversationId": "c1",
+                "type": "dm_agent",
+                "title": "sync window",
+                "lastSeq": last_seq,
+                "updatedAt": 1_766_580_000_000_i64,
+                "members": []
+            }],
+            "cursors": [{"conversationId": "c1", "readSeq": read_seq}]
+        }
+    }))
+    .expect("sync window response json")
+}
+
+fn window_page(start: i64, end: i64, last_seq: i64) -> serde_json::Value {
+    let messages = (start..=end)
+        .map(|seq| message_json(&format!("m{seq}"), seq, "agent", "a2", &format!("w |{seq}")))
+        .collect();
+    page_json(messages, last_seq)
+}
+
+/// 新建本地：full sync 仅 seed pending → warm-start latest 200（801..=1000）。
+fn seed_windowed_core(last_seq: i64) -> Harness {
+    let mut h = start_registered();
+    h.core
+        .finish_refresh_sync(0, Ok(window_sync_doc(last_seq, last_seq)))
+        .expect("finish fresh sync");
+    let first = last_seq - super::SYNC_WINDOW_MESSAGES + 1;
+    h.transport
+        .respond_ok(window_page(first, last_seq, last_seq));
+    let out = block_on(h.core.warm_start_conversation("c1")).expect("warm start");
+    assert!(!out.stale && out.recv_seq == last_seq, "seed warm: {out:?}");
+    let _ = h.core.drain_events();
+    h
+}
+
+#[test]
+fn fresh_full_sync_seeds_warm_pending_without_full_backfill() {
+    let mut h = start_registered();
+    h.core
+        .finish_refresh_sync(0, Ok(window_sync_doc(1000, 1000)))
+        .expect("fresh full sync");
+    let pending = h.core.pending_warm_starts().expect("pending");
+    assert_eq!(pending.len(), 1, "fresh /sync must seed one warm pending");
+    assert!(pending[0].is_warm_pending());
+    assert_eq!(pending[0].target_seq, 1000);
+    assert_eq!(h.core.db.message_count("c1").unwrap(), 0);
+    let _ = h.core.drain_events();
+
+    // Fresh must not emit 0→N BackfillNeeded (even before warm completes).
+    let emitted = h
+        .core
+        .emit_local_backfill_gaps(std::time::Instant::now())
+        .expect("local gap scan");
+    assert_eq!(emitted, 0);
+    assert!(
+        !h.core
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::BackfillNeeded(_))),
+        "fresh warm_pending must not become 0→last BackfillNeeded"
+    );
+
+    h.transport.respond_ok(window_page(801, 1000, 1000));
+    let out = block_on(h.core.warm_start_conversation("c1")).expect("warm latest");
+    assert_eq!(out.fetched, 200);
+    assert_eq!(out.applied, 200);
+    assert_eq!(out.head_seq, Some(801));
+    assert_eq!(out.recv_seq, 1000);
+    assert_eq!(out.synced_seq, 1000);
+    assert_eq!(out.local_floor_seq, 800, "F=实际 h-1");
+    assert!(!out.stale);
+    assert_eq!(h.core.db.message_count("c1").unwrap(), 200);
+    assert_eq!(h.core.db.cursor("c1").unwrap().unwrap().read_seq, 1000);
+    let conv = h.core.db.get_conversation("c1").unwrap().unwrap();
+    assert_eq!(
+        conv.unread_count, 0,
+        "warm-start latest 不得把 readSeq=last 的新设备未读变非0"
+    );
+    let state = h.core.db.window_state("c1").unwrap().unwrap();
+    assert!(state.is_windowed());
+    assert!(!state.is_warm_pending());
+    assert!(h.core.pending_warm_starts().unwrap().is_empty());
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0,
+        "warm 成功后 R=N 无 gap"
+    );
+}
+
+#[test]
+fn large_gap_resets_window_by_current_u_and_sse_cannot_regress_watermarks() {
+    let mut h = seed_windowed_core(1000);
+    // 老设备久未用：U=1500，gap=500>W=200 → 不完整 backfill，进入 warm_pending（旧 R/F 暂不动）。
+    let mut up = ConversationUpsert::new("c1", ConversationType::DmAgent);
+    up.last_seq = 1500;
+    h.core.upsert_conversation(&up).unwrap();
+    let _ = h.core.drain_events();
+    let now = std::time::Instant::now();
+    let emitted = h.core.emit_local_backfill_gaps(now).unwrap();
+    assert_eq!(emitted, 0, ">W 不产生 BackfillNeeded");
+    assert_eq!(h.core.pending_warm_starts().unwrap().len(), 1);
+    assert!(
+        !h.core
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::BackfillNeeded(_)))
+    );
+    assert_eq!(
+        h.core.db.message_count("c1").unwrap(),
+        200,
+        "成功前旧窗口仍在（C-03）"
+    );
+
+    // 并发 SSE：warm 在途时 seq1501 先到，最终 R/S 必须 1501，不能被 1500 覆盖。
+    let new_msg = protocol_message("m1501", 1501, SenderKind::Agent, "a2", "live");
+    h.core
+        .apply_sync_event(SyncEvent::MessageAppended {
+            conversation_id: "c1".to_owned(),
+            message: new_msg,
+            replay: false,
+        })
+        .unwrap();
+    let _ = h.core.drain_events();
+    h.transport.respond_ok(window_page(1301, 1500, 1500));
+    let out = block_on(h.core.warm_start_conversation("c1")).expect("window reset warm_start");
+    assert_eq!(out.head_seq, Some(1301));
+    assert_eq!(out.recv_seq, 1501, "R=max(old,U_current)，含 SSE 1501");
+    assert_eq!(out.synced_seq, 1501);
+    assert_eq!(out.local_floor_seq, 1300, "F 用实际 h-1，不是旧 F 的 min");
+    assert_eq!(
+        h.core.db.message_count("c1").unwrap(),
+        201,
+        "1301..=1501 连续；旧 801..1000 被删"
+    );
+    let before = h
+        .core
+        .messages_before("c1", 1301, 50)
+        .expect("local older page");
+    assert!(
+        before.messages.is_empty(),
+        "窗口 reset 真删旧行：messages_before 不得返回旧岛"
+    );
+    assert!(!before.has_more);
+    assert_eq!(h.core.db.cursor("c1").unwrap().unwrap().recv_seq, 1501);
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn server_retained_prefix_enters_window_policy_and_does_not_stall_recv() {
+    let mut h = seed_windowed_core(850);
+    let mut up = ConversationUpsert::new("c1", ConversationType::DmAgent);
+    up.last_seq = 1000;
+    h.core.upsert_conversation(&up).unwrap();
+    let _ = h.core.drain_events();
+
+    // 先走正常 small gap（150<=200）：会 emit 一个 BackfillNeeded(850,1000)。
+    let emitted = h
+        .core
+        .emit_local_backfill_gaps(std::time::Instant::now())
+        .unwrap();
+    assert_eq!(emitted, 1);
+    let events = h.core.drain_events();
+    assert!(events.iter().any(
+        |e| matches!(e, Event::BackfillNeeded(r) if r.after_seq == 850 && r.until_seq == 1000)
+    ));
+
+    // 服务端 page 返回 retainedFromSeq=901（server floor=900；旧前缀永久清掉），只回 901..=1000。
+    let mut page = window_page(901, 1000, 1000);
+    page["retainedFromSeq"] = serde_json::json!(901);
+    page["hasMore"] = serde_json::json!(false);
+    h.transport.respond_ok(page.clone());
+    let outcome =
+        block_on(h.core.backfill_conversation("c1", 850, 1000, 100)).expect("backfill page");
+    assert!(outcome.complete);
+    assert_eq!(
+        h.core.db.cursor("c1").unwrap().unwrap().recv_seq,
+        850,
+        "旧 recv 在策略前不虚假前进"
+    );
+    let state = h.core.db.window_state("c1").unwrap().unwrap();
+    assert!(
+        state.is_warm_pending(),
+        "server floor 越过 recv → 转窗口 reset pending"
+    );
+    assert_eq!(state.server_retained_from_seq, 901);
+
+    // 后续 reconcile 不再重复 old full gap（C-01 不卡死）。
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0
+    );
+    assert!(
+        !h.core
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, Event::BackfillNeeded(_)))
+    );
+
+    // warm latest：实际 h=901 → F=900，R=S=1000；旧 651..850 被删，901..1000 保留。
+    h.transport.respond_ok(page);
+    let out = block_on(h.core.warm_start_conversation("c1")).expect("warm after server cleanup");
+    assert_eq!(out.head_seq, Some(901));
+    assert_eq!(out.recv_seq, 1000);
+    assert_eq!(out.local_floor_seq, 900);
+    assert_eq!(h.core.db.message_count("c1").unwrap(), 100);
+    assert!(h.core.pending_warm_starts().unwrap().is_empty());
+    let _ = h.core.drain_events();
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0,
+        "no infinite BackfillNeeded"
+    );
+}
+
+#[test]
+fn load_older_messages_is_explicit_remote_and_keeps_local_watermarks_intact() {
+    let mut h = seed_windowed_core(1000);
+    let before_requests = h.transport.request_count();
+    let page = h.core.messages_before("c1", 801, 50).expect("local before");
+    assert!(page.messages.is_empty());
+    assert!(!page.has_more);
+    assert_eq!(
+        h.transport.request_count(),
+        before_requests,
+        "messages_before 必须纯本地，不得联网"
+    );
+
+    let mut server_page = window_page(601, 800, 1000);
+    server_page["retainedFromSeq"] = serde_json::json!(1);
+    server_page["hasMore"] = serde_json::json!(true);
+    h.transport.respond_ok(server_page);
+    let out = block_on(h.core.load_older_messages("c1", 801, 200)).expect("explicit older network");
+    assert_eq!(out.fetched, 200);
+    assert_eq!(out.applied, 200);
+    assert_eq!(out.head_seq, Some(601));
+    assert_eq!(out.tail_seq, Some(800));
+    assert_eq!(out.local_floor_seq, 600, "成功按需回源后可下调 floor");
+    assert!(
+        out.server_has_more,
+        "server_has_more 与 local has_more 独立自足"
+    );
+    assert_eq!(h.core.db.message_count("c1").unwrap(), 400);
+    let cur = h.core.db.cursor("c1").unwrap().unwrap();
+    assert_eq!(
+        (cur.recv_seq, cur.synced_seq, cur.read_seq),
+        (1000, 1000, 1000)
+    );
+    assert_eq!(
+        h.core
+            .db
+            .get_conversation("c1")
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        0
+    );
+    let _ = h.core.drain_events();
+    // 现在 local 分页可以拿回 601..=800 的页；仍不需网络。
+    let page = h
+        .core
+        .messages_before("c1", 801, 200)
+        .expect("local older after load");
+    assert_eq!(page.messages.first().map(|m| m.seq), Some(601));
+    assert_eq!(page.messages.last().map(|m| m.seq), Some(800));
+    assert_eq!(
+        h.transport.request_count(),
+        before_requests + 1,
+        "只有显式 API 发了一次网络"
+    );
+}
+
+#[test]
+fn clear_after_warm_does_not_become_fresh_and_bumps_generation() {
+    let mut h = seed_windowed_core(1000);
+    let gen_before = h.core.db.window_state("c1").unwrap().unwrap().generation;
+    h.core.clear_conversation_messages("c1").expect("clear");
+    let state = h.core.db.window_state("c1").unwrap().unwrap();
+    assert!(state.is_cleared());
+    assert!(
+        state.generation > gen_before,
+        "clear invalidates in-flight warm generation"
+    );
+    assert!(h.core.pending_warm_starts().unwrap().is_empty());
+    let cur = h.core.db.cursor("c1").unwrap().unwrap();
+    assert_eq!((cur.recv_seq, cur.synced_seq), (1000, 1000));
+    let conv = h.core.db.get_conversation("c1").unwrap().unwrap();
+    assert_eq!(conv.local_floor_seq, 1000);
+    assert_eq!(conv.unread_count, 0);
+    let _ = h.core.drain_events();
+
+    // 再次 /sync 同 doc 不得把 clear 误判 fresh/warm。
+    h.core
+        .finish_refresh_sync(0, Ok(window_sync_doc(1000, 1000)))
+        .expect("sync after clear");
+    assert!(h.core.pending_warm_starts().unwrap().is_empty());
+    assert!(block_on(h.core.warm_start_conversation("c1")).is_err());
+    assert_eq!(
+        h.core.db.message_count("c1").unwrap(),
+        0,
+        "clear 后不得自动拉回"
+    );
+    assert_eq!(
+        h.core
+            .emit_local_backfill_gaps(std::time::Instant::now())
+            .unwrap(),
+        0
+    );
 }
